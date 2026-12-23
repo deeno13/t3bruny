@@ -57,7 +57,11 @@ pub fn run() {
             } => api.prevent_exit(),
             // The process ends without dropping anything, and an SSH session left behind would
             // keep its machine from pausing.
-            tauri::RunEvent::Exit => handle.state::<Arc<App>>().transport.close_all(),
+            tauri::RunEvent::Exit => {
+                let app = handle.state::<Arc<App>>();
+                app.proxies.stop_all();
+                app.transport.close_all();
+            }
             _ => {}
         });
 }

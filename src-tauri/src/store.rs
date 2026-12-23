@@ -3,7 +3,9 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -80,6 +82,31 @@ pub struct MachineRecord {
     pub pause_op_id: Option<String>,
     #[serde(default)]
     pub paused_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub proxy: ProxyRecord,
+}
+
+/// What a machine's Sleep-Aware Proxy keeps, so that T3 Code stays paired across restarts.
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProxyRecord {
+    /// The proxy's own token for the T3 server on the machine; `None` until that is set up.
+    pub upstream_token: Option<String>,
+    /// Tokens the proxy issued to T3 Code.
+    pub client_tokens: Vec<String>,
+    /// The T3 server's `ExecutionEnvironmentDescriptor`, as last seen.
+    pub descriptor: Option<Value>,
+    /// The T3 server's `AuthSessionState` for `upstream_token`, as last seen.
+    pub auth_session: Option<Value>,
+}
+
+/// Without the tokens.
+impl fmt::Debug for ProxyRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyRecord")
+            .field("descriptor", &self.descriptor)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A deletion the user confirmed that Bruny has not yet been seen to carry out.
@@ -172,6 +199,7 @@ impl Store {
                 cache_stale: false,
                 pause_op_id: None,
                 paused_at: None,
+                proxy: ProxyRecord::default(),
             };
             state.machines.insert(vm_id.to_owned(), record.clone());
             Ok(record)
@@ -275,6 +303,27 @@ mod tests {
         write_private(&file, b"{ not json").unwrap();
         assert!(Store::open(file.clone()).is_err());
         assert_eq!(fs::read(file).unwrap(), b"{ not json");
+    }
+
+    #[test]
+    fn a_machine_saved_before_there_was_a_proxy_still_loads() {
+        let root = tempfile::tempdir().unwrap();
+        let file = AppPaths::under(root.path()).state_file();
+        let saved = br#"{"machines":{"vm-1":{"vmId":"vm-1","name":"a","localPort":42700}}}"#;
+        write_private(&file, saved).unwrap();
+        let store = Store::open(file).unwrap();
+        let proxy = store.read(|state| state.machines["vm-1"].proxy.clone());
+        assert_eq!(proxy, ProxyRecord::default());
+    }
+
+    #[test]
+    fn tokens_stay_out_of_debug_output() {
+        let proxy = ProxyRecord {
+            upstream_token: Some("upstream-secret".into()),
+            client_tokens: vec!["client-secret".into()],
+            ..Default::default()
+        };
+        assert!(!format!("{proxy:?}").contains("secret"));
     }
 
     #[cfg(unix)]

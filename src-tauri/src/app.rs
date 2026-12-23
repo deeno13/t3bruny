@@ -1,9 +1,11 @@
 //! The app itself, free of Tauri so tests can run it: what it is connected to, what it knows, and
 //! the polling that keeps that current.
 
-use crate::bruny::{AuthEnv, AuthSource, BrunyApiError, BrunyCli, BrunyRestClient, Vm, auth};
+use crate::bruny::{
+    AuthEnv, AuthSource, BrunyApiError, BrunyCli, BrunyRestClient, PowerState, Vm, auth,
+};
 use crate::clock::SharedClock;
-use crate::contracts::LeaseGuard;
+use crate::contracts::{LeaseGuard, ProxyRuntime};
 use crate::cost::{self, BillingSummary};
 use crate::events::EventsHub;
 use crate::fleet::{Fleet, FleetView};
@@ -11,10 +13,11 @@ use crate::lifecycle::Lifecycle;
 use crate::paths::AppPaths;
 use crate::poller::{self, Cadence};
 use crate::process;
-use crate::store::{Settings, Store};
+use crate::proxy::{ProxyContext, ProxyManager};
+use crate::store::{MachineRecord, Settings, Store};
 use crate::telemetry::{self, ActivityItem, MetricsSnapshot, Telemetry};
 use crate::transport::{BrunyAccess, PrivateSshTunnel, SshIdentity};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::Serialize;
 use std::sync::{Arc, Mutex, Weak};
@@ -78,11 +81,12 @@ impl Connection {
 pub struct App {
     pub paths: AppPaths,
     pub clock: SharedClock,
-    pub store: Store,
+    pub store: Arc<Store>,
     pub events: EventsHub,
     pub telemetry: Telemetry,
     pub leases: Arc<dyn LeaseGuard>,
     pub transport: Arc<PrivateSshTunnel>,
+    pub proxies: ProxyManager,
     /// What the lifecycle actions use beyond Bruny itself.
     pub lifecycle: Lifecycle,
     env: AuthEnv,
@@ -103,28 +107,39 @@ impl App {
         leases: Arc<dyn LeaseGuard>,
         emit: UiEmitter,
     ) -> Result<Arc<Self>> {
-        let store = Store::open(paths.state_file())?;
+        let store = Arc::new(Store::open(paths.state_file())?);
         let identity = SshIdentity::new(&paths);
-        Ok(Arc::new_cyclic(|app: &Weak<Self>| Self {
-            paths,
-            clock,
-            store,
-            events: EventsHub::default(),
-            telemetry: Telemetry::default(),
-            leases,
-            transport: Arc::new(PrivateSshTunnel::new("ssh", identity, app.clone())),
-            lifecycle: Lifecycle::default(),
-            env,
-            connection: Default::default(),
-            fleet: Default::default(),
-            refreshing: Default::default(),
-            popover_open: watch::Sender::new(false),
-            emit,
+        Ok(Arc::new_cyclic(|app: &Weak<Self>| {
+            let transport = Arc::new(PrivateSshTunnel::new("ssh", identity, app.clone()));
+            let proxies = ProxyManager::new(ProxyContext {
+                transport: transport.clone(),
+                runtime: Arc::new(app.clone()),
+                store: store.clone(),
+                clock: clock.clone(),
+            });
+            Self {
+                paths,
+                clock,
+                store,
+                events: EventsHub::default(),
+                telemetry: Telemetry::default(),
+                leases,
+                transport,
+                proxies,
+                lifecycle: Lifecycle::default(),
+                env,
+                connection: Default::default(),
+                fleet: Default::default(),
+                refreshing: Default::default(),
+                popover_open: watch::Sender::new(false),
+                emit,
+            }
         }))
     }
 
-    /// Polls for as long as the app runs.
+    /// Serves the proxies and polls for as long as the app runs.
     pub async fn run(self: Arc<Self>) {
+        self.proxies.start_all().await;
         let open = || self.popover_open.subscribe();
         let fleet = poller::run(self.clock.clone(), FLEET, open(), || self.refresh_fleet());
         let events = poller::run(self.clock.clone(), EVENTS, open(), || self.refresh_events());
@@ -377,5 +392,32 @@ impl BrunyAccess for Weak<App> {
     async fn bruny(&self) -> Option<(Arc<BrunyRestClient>, BrunyCli)> {
         let app = self.upgrade()?;
         Some((app.client().await?, app.cli().await?))
+    }
+}
+
+#[async_trait]
+impl ProxyRuntime for Weak<App> {
+    fn record(&self, vm_id: &str) -> Option<MachineRecord> {
+        let app = self.upgrade()?;
+        app.store.read(|state| state.machines.get(vm_id).cloned())
+    }
+
+    fn power_state(&self, vm_id: &str) -> Option<PowerState> {
+        let vms = self.upgrade()?.cached_vms();
+        Some(vms.iter().find(|vm| vm.id == vm_id)?.power_state())
+    }
+
+    /// Turns are not observed yet, and one that may be running must not be cut off.
+    fn has_active_turn(&self, _vm_id: &str) -> bool {
+        true
+    }
+
+    async fn capture(&self, _vm_id: &str) -> Result<()> {
+        bail!("Captures are not recorded yet")
+    }
+
+    async fn request_wake(&self, vm_id: &str) -> Result<()> {
+        let app = self.upgrade().context("t3bruny is quitting")?;
+        app.wake_machine(vm_id).await
     }
 }

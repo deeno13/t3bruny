@@ -229,6 +229,7 @@ impl App {
         if let Some(transport) = self.lifecycle.transport.get() {
             transport.close_tunnel(vm_id).await;
         }
+        self.proxies.stop(vm_id).await;
         self.lifecycle.reap.notify_one();
         Ok(())
     }

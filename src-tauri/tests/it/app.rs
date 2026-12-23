@@ -10,6 +10,8 @@ use t3bruny_lib::bruny::AuthEnv;
 use t3bruny_lib::clock::FakeClock;
 use t3bruny_lib::contracts::NoPoolLeaseGuard;
 use t3bruny_lib::paths::AppPaths;
+use t3bruny_lib::store::State;
+use tokio::net::TcpStream;
 
 /// Saves the key it reads, as `bruny login` does; refuses any but `KEY`.
 const LOGIN: &str = r#"
@@ -267,4 +269,31 @@ async fn metrics_poll_stops_when_hidden_and_activity_shares_events_poller() {
     assert_eq!(summary.quota.running_ram_gb, 8);
     assert!(summary.estimate.month_usd > 0.0);
     assert_eq!(bruny.count("GET /v1/events"), events_before);
+}
+
+#[tokio::test]
+async fn serves_a_managed_machine_until_it_is_deleted() {
+    let desktop = Desktop::new().await;
+    let app = &desktop.app;
+    desktop.install_cli();
+    desktop.save_key(KEY);
+    desktop
+        .bruny
+        .on("/v1/vms/vm-1", 200, vm("vm-1", "worker-01", "stopped"));
+    app.store.add_machine("vm-1", "worker-01").unwrap();
+    let port = {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().port()
+    };
+    let set_port = |state: &mut State| {
+        state.machines.get_mut("vm-1").unwrap().local_port = port;
+        Ok(())
+    };
+    app.store.update(set_port).unwrap();
+
+    tokio::spawn(app.clone().run());
+    until("the proxy", || app.proxies.machine("vm-1").is_some()).await;
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+    app.delete_machine("vm-1", true).await.unwrap();
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
 }

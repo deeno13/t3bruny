@@ -9,6 +9,7 @@ mod lifecycle;
 mod live;
 #[cfg(unix)]
 mod port_links;
+mod proxy;
 mod rest;
 mod support;
 #[cfg(unix)]
