@@ -152,6 +152,7 @@ code {
 
 main {
   flex: 1;
+  position: relative;
   overflow-y: auto;
 }
 
@@ -346,6 +347,64 @@ section + section {
 
 .lifecycle .actions:empty {
   display: none;
+}
+
+.adopt {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  padding: 12px 16px;
+}
+
+.adopt:empty {
+  display: none;
+}
+
+.adopt .facts {
+  width: 100%;
+  padding: 0;
+}
+
+.adopt .facts dd {
+  overflow-wrap: anywhere;
+}
+
+.adopt [role="alert"] {
+  padding: 0;
+}
+
+.new-machine {
+  display: grid;
+  gap: 4px;
+  padding: 8px 16px 16px;
+}
+
+.new-machine label {
+  display: grid;
+  grid-template-columns: 110px 1fr;
+  align-items: center;
+  min-height: 40px;
+}
+
+.new-machine input:not([type="checkbox"]),
+.new-machine select {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--field);
+  color: inherit;
+  font: inherit;
+}
+
+.new-machine [type="checkbox"] {
+  justify-self: end;
+  accent-color: var(--accent);
+}
+
+.new-machine button {
+  margin-top: 8px;
 }
 
 .destructive {

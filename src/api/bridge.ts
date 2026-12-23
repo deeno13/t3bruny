@@ -2,12 +2,15 @@ import { createContext, useContext, useEffect, useState } from "react";
 import type {
   ActivityItem,
   BillingSummary,
+  Catalog,
   Fleet,
   ForeignLease,
   MetricsSnapshot,
+  NewMachine,
   PauseAllSummary,
   PauseOutcome,
   PortLink,
+  Provisioning,
   Settings,
   Setup,
 } from "../types";
@@ -19,6 +22,7 @@ export interface Topics {
   settings: Settings;
   billing: BillingSummary;
   telemetry: MetricsSnapshot | null;
+  provisioning: Provisioning;
 }
 
 /** Everything the UI asks of the backend: `ipc.ts` in the app, `mock.ts` in tests and a browser. */
@@ -45,6 +49,11 @@ export interface Bridge {
   foreignLeases(): Promise<ForeignLease[]>;
   setDeleteLock(vmId: string, locked: boolean, confirmed: boolean): Promise<void>;
   deleteMachine(vmId: string, confirmed: boolean): Promise<void>;
+  getCatalog(): Promise<Catalog>;
+  /** Resolves once Bruny took the order; T3 Code is then set up in the background. */
+  createMachine(machine: NewMachine): Promise<{ id: string; name: string }>;
+  /** Only `switchVersion` replaces a T3 server with an older one. How it goes is in `provisioning`. */
+  enableT3Code(vmId: string, switchVersion: boolean): Promise<void>;
   watchVmMetrics(vmId: string | null): Promise<MetricsSnapshot | null>;
   getActivity(vmId?: string | null, limit?: number): Promise<ActivityItem[]>;
 }

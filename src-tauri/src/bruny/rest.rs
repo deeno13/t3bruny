@@ -141,6 +141,34 @@ pub struct VmMetrics {
     pub disk: Vec<MetricPoint>,
 }
 
+/// A place machines run in. Like `Plan` and `Image`, only `catalog::CatalogCache` asks for it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Region {
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+}
+
+/// A machine size.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Plan {
+    pub id: String,
+    pub name: String,
+    pub vcpus: Option<u32>,
+    #[serde(alias = "memory_mb")]
+    pub memory_mb: u64,
+    #[serde(alias = "disk_gb")]
+    pub disk_gb: u64,
+    pub available: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Image {
+    pub id: String,
+    pub name: String,
+}
+
 /// A page of a list; `next_cursor` asks for the one after it.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Page<T> {
@@ -197,6 +225,19 @@ impl BrunyRestClient {
             .send(self.get(&format!("vms/{encoded}/metrics")))
             .await?;
         Ok(parse_vm_metrics(&value))
+    }
+
+    pub async fn regions(&self) -> Result<Vec<Region>, BrunyApiError> {
+        Ok(self.page("regions", None).await?.items)
+    }
+
+    /// Machine sizes.
+    pub async fn plans(&self) -> Result<Vec<Plan>, BrunyApiError> {
+        Ok(self.page("plans", None).await?.items)
+    }
+
+    pub async fn images(&self) -> Result<Vec<Image>, BrunyApiError> {
+        Ok(self.page("images", None).await?.items)
     }
 
     async fn page<T: DeserializeOwned>(

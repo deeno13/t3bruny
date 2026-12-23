@@ -4,6 +4,7 @@
 use crate::bruny::{
     AuthEnv, AuthSource, BrunyApiError, BrunyCli, BrunyRestClient, PowerState, Vm, auth,
 };
+use crate::catalog::CatalogCache;
 use crate::clock::SharedClock;
 use crate::contracts::{LeaseGuard, ProxyRuntime};
 use crate::cost::{self, BillingSummary};
@@ -13,6 +14,7 @@ use crate::lifecycle::Lifecycle;
 use crate::paths::AppPaths;
 use crate::poller::{self, Cadence};
 use crate::process;
+use crate::provision::Provisioning;
 use crate::proxy::{ProxyContext, ProxyManager};
 use crate::store::{MachineRecord, Settings, Store};
 use crate::telemetry::{self, ActivityItem, MetricsSnapshot, Telemetry};
@@ -89,6 +91,8 @@ pub struct App {
     pub proxies: ProxyManager,
     /// What the lifecycle actions use beyond Bruny itself.
     pub lifecycle: Lifecycle,
+    pub catalog: CatalogCache,
+    pub(crate) provisioning: Provisioning,
     env: AuthEnv,
     /// Held while looking for the CLI and credentials, so that happens once at a time.
     connection: tokio::sync::Mutex<Connection>,
@@ -109,6 +113,7 @@ impl App {
     ) -> Result<Arc<Self>> {
         let store = Arc::new(Store::open(paths.state_file())?);
         let identity = SshIdentity::new(&paths);
+        let catalog = CatalogCache::new(&paths, clock.clone());
         Ok(Arc::new_cyclic(|app: &Weak<Self>| {
             let transport = Arc::new(PrivateSshTunnel::new("ssh", identity, app.clone()));
             let proxies = ProxyManager::new(ProxyContext {
@@ -127,6 +132,8 @@ impl App {
                 transport,
                 proxies,
                 lifecycle: Lifecycle::default(),
+                catalog,
+                provisioning: Provisioning::default(),
                 env,
                 connection: Default::default(),
                 fleet: Default::default(),

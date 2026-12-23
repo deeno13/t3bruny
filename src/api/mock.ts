@@ -1,5 +1,5 @@
 import { BILLING_URL } from "../format";
-import type { ActivityItem, Machine, PortLink, Settings } from "../types";
+import type { ActivityItem, Catalog, Machine, PortLink, Settings } from "../types";
 import type { Bridge, Topics } from "./bridge";
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -31,6 +31,7 @@ export function mockMachine(machine: Partial<Machine> & { name: string }): Machi
     locked: false,
     createdAt: "2026-12-23T08:00:00Z",
     localPort: null,
+    t3ServerVersion: null,
     ...machine,
   };
 }
@@ -47,12 +48,25 @@ const DEFAULT_ACTIVITY: ActivityItem[] = [
   },
 ];
 
+const CATALOG: Catalog = {
+  regions: [
+    { id: "kul1", name: "Kuala Lumpur 1", available: true },
+    { id: "sgp1", name: "Singapore 1", available: false },
+  ],
+  plans: [
+    { id: "medium", name: "Medium", vcpus: null, memoryMb: 12288, diskGb: 120, available: false },
+    { id: "default-4g", name: "Small", vcpus: 2, memoryMb: 4096, diskGb: 40, available: true },
+    { id: "medium-8g", name: "Medium", vcpus: 4, memoryMb: 8192, diskGb: 60, available: true },
+  ],
+  images: [{ id: "debian-13-desktop", name: "Debian 13 desktop (XFCE)" }],
+};
+
 const TOPICS: Topics = {
   setup: { cliInstalled: true, auth: "signedIn", authSource: "cliConfig" },
   fleet: {
     machines: [
       mockMachine({ name: "worker-02" }),
-      mockMachine({ name: "calm-otter", powerState: "running", status: "running", localPort: 42700 }),
+      mockMachine({ name: "calm-otter", powerState: "running", status: "running", localPort: 42700, t3ServerVersion: "0.1.17" }),
       mockMachine({ name: "worker-01", powerState: "waking" }),
       mockMachine({ name: "brave-heron", localPort: 42701 }),
     ],
@@ -81,6 +95,7 @@ const TOPICS: Topics = {
     },
   },
   telemetry: null,
+  provisioning: { desktopVersion: "0.1.17", machines: [] },
 };
 
 export interface MockBridge extends Bridge {
@@ -194,6 +209,19 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
     foreignLeases: async () => [],
     setDeleteLock: async (id, locked) => change(id, { locked }),
     deleteMachine: async (id) => setMachines(topics.fleet.machines.filter((m) => m.id !== id)),
+    getCatalog: async () => CATALOG,
+    createMachine: async (machine) => {
+      const name = machine.name ?? "swift-ibis";
+      const { region, plan, image } = machine;
+      const localPort = machine.enableT3Code ? 42702 : null;
+      const created = mockMachine({ name, region, plan, image, localPort, powerState: "running", status: "running" });
+      setMachines([...topics.fleet.machines, created]);
+      return { id: created.id, name };
+    },
+    enableT3Code: async (id) => {
+      const known = topics.fleet.machines.find((m) => m.id === id)?.localPort;
+      change(id, { localPort: known ?? 42702, t3ServerVersion: topics.provisioning.desktopVersion });
+    },
     watchVmMetrics: async (vmId) => (vmId && topics.telemetry?.vmId === vmId ? topics.telemetry : null),
     getActivity: async (vmId, limit = 30) =>
       DEFAULT_ACTIVITY.filter((item) => !vmId || item.targetId === vmId).slice(0, limit),

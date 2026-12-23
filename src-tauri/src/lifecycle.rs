@@ -105,7 +105,9 @@ impl App {
             }
             Err(e) => return Err(explain(e)),
         }
-        self.wait_for(&client, vm_id, PowerState::Running).await
+        self.wait_for(&client, vm_id, PowerState::Running).await?;
+        self.sync_t3_version_on_wake(vm_id).await;
+        Ok(())
     }
 
     /// The one way a machine is paused: Lease check, Capture, close the tunnel, pause, verify.
@@ -310,7 +312,7 @@ impl App {
         self.client().await.context("Not signed in to Bruny")
     }
 
-    async fn vm(&self, client: &Arc<BrunyRestClient>, vm_id: &str) -> Result<Vm> {
+    pub(crate) async fn vm(&self, client: &Arc<BrunyRestClient>, vm_id: &str) -> Result<Vm> {
         self.retrying(client, true, || client.vm(vm_id))
             .await
             .map_err(explain)

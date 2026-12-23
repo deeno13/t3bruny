@@ -9,6 +9,7 @@ const GET = {
   settings: "get_settings",
   billing: "get_billing_summary",
   telemetry: "get_vm_metrics",
+  provisioning: "get_provisioning",
 } as const;
 
 export const ipc: Bridge = {
@@ -36,6 +37,9 @@ export const ipc: Bridge = {
   foreignLeases: () => invoke("foreign_leases"),
   setDeleteLock: (vmId, locked, confirmed) => invoke("set_delete_lock", { vmId, locked, confirmed }),
   deleteMachine: (vmId, confirmed) => invoke("delete_machine", { vmId, confirmed }),
+  getCatalog: () => invoke("get_catalog"),
+  createMachine: (machine) => invoke("create_machine", { machine }),
+  enableT3Code: (vmId, switchVersion) => invoke("enable_t3_code", { vmId, switchVersion }),
   watchVmMetrics: (vmId) => invoke("watch_vm_metrics", { vmId }),
   getActivity: (vmId = null, limit = 30) => invoke("get_activity", { vmId, limit }),
 };

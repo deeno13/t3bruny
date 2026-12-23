@@ -12,10 +12,11 @@ const byName = (a: Machine, b: Machine) => a.name.localeCompare(b.name, undefine
 interface Props {
   fleet: Fleet | null;
   onOpen: (machine: Machine) => void;
+  onNew: () => void;
   onSettings: () => void;
 }
 
-export function FleetView({ fleet, onOpen, onSettings }: Props) {
+export function FleetView({ fleet, onOpen, onNew, onSettings }: Props) {
   const [problems, setProblems] = useState<string[]>([]);
   const machines = fleet?.machines.toSorted(byName) ?? [];
   const groups = [
@@ -27,6 +28,11 @@ export function FleetView({ fleet, onOpen, onSettings }: Props) {
     <>
       <Header title="Machines">
         <PauseAll machines={machines} onProblems={setProblems} />
+        <button type="button" className="icon-button" aria-label="New Machine" onClick={onNew}>
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 3v10M3 8h10" />
+          </svg>
+        </button>
         <button type="button" className="icon-button" aria-label="Settings" onClick={onSettings}>
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="M2 5h6m4 0h2M2 11h2m4 0h6" />

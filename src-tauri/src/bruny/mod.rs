@@ -10,5 +10,6 @@ pub use auth::{AuthEnv, AuthSource, Credentials};
 pub use cli::BrunyCli;
 pub use operations::{Operation, VmAction};
 pub use rest::{
-    BrunyApiError, BrunyEvent, BrunyRestClient, MetricPoint, PowerState, Vm, VmMetrics,
+    BrunyApiError, BrunyEvent, BrunyRestClient, Image, MetricPoint, Plan, PowerState, Region, Vm,
+    VmMetrics,
 };

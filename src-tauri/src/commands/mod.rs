@@ -4,6 +4,7 @@
 mod fleet;
 mod lifecycle;
 mod port_links;
+mod provision;
 mod settings;
 mod setup;
 mod telemetry;
@@ -41,6 +42,10 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         lifecycle::foreign_leases,
         lifecycle::set_delete_lock,
         lifecycle::delete_machine,
+        provision::get_catalog,
+        provision::create_machine,
+        provision::enable_t3_code,
+        provision::get_provisioning,
         telemetry::get_vm_metrics,
         telemetry::watch_vm_metrics,
         telemetry::get_activity,

@@ -1,6 +1,7 @@
 //! Tests across the app's boundaries: a mock Bruny over HTTP and an executable fake `bruny`.
 
 mod app;
+mod catalog;
 #[cfg(unix)]
 mod cli;
 mod events;
@@ -9,6 +10,8 @@ mod lifecycle;
 mod live;
 #[cfg(unix)]
 mod port_links;
+#[cfg(unix)]
+mod provision;
 mod proxy;
 mod rest;
 mod support;

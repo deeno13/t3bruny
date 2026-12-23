@@ -13,6 +13,7 @@ export interface Machine {
   createdAt: string;
   /** T3-Managed Machines only: the port their proxy is served on. */
   localPort: number | null;
+  t3ServerVersion: string | null;
 }
 
 export interface Fleet {

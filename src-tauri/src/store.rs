@@ -66,6 +66,17 @@ pub struct Settings {
     pub billing: BillingSettings,
 }
 
+/// A credential kept out of debug output.
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 /// A T3-Managed Machine. Every other machine on the account is a Plain VM.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +95,14 @@ pub struct MachineRecord {
     pub paused_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub proxy: ProxyRecord,
+    /// Its T3 server's own id, which no two machines may share.
+    #[serde(default)]
+    pub environment_id: Option<String>,
+    /// Lets this app in to its T3 server.
+    #[serde(default)]
+    pub upstream_token: Option<Secret>,
+    #[serde(default)]
+    pub t3_server_version: Option<String>,
 }
 
 /// What a machine's Sleep-Aware Proxy keeps, so that T3 Code stays paired across restarts.
@@ -200,6 +219,9 @@ impl Store {
                 pause_op_id: None,
                 paused_at: None,
                 proxy: ProxyRecord::default(),
+                environment_id: None,
+                upstream_token: None,
+                t3_server_version: None,
             };
             state.machines.insert(vm_id.to_owned(), record.clone());
             Ok(record)

@@ -33,6 +33,7 @@ pub struct MachineView {
     pub created_at: DateTime<Utc>,
     /// T3-Managed Machines only: the port their proxy is served on.
     pub local_port: Option<u16>,
+    pub t3_server_version: Option<String>,
 }
 
 /// The fleet as Bruny last reported it.
@@ -45,17 +46,21 @@ pub struct Fleet {
 
 impl Fleet {
     pub fn view(&self, state: &State) -> FleetView {
-        let machine = |vm: &Vm| MachineView {
-            id: vm.id.clone(),
-            name: vm.name.clone(),
-            region: vm.region.clone(),
-            plan: vm.plan.clone(),
-            image: vm.image.clone(),
-            power_state: vm.power_state(),
-            status: vm.status.clone(),
-            locked: vm.locked,
-            created_at: vm.created_at,
-            local_port: state.machines.get(&vm.id).map(|r| r.local_port),
+        let machine = |vm: &Vm| {
+            let record = state.machines.get(&vm.id);
+            MachineView {
+                id: vm.id.clone(),
+                name: vm.name.clone(),
+                region: vm.region.clone(),
+                plan: vm.plan.clone(),
+                image: vm.image.clone(),
+                power_state: vm.power_state(),
+                status: vm.status.clone(),
+                locked: vm.locked,
+                created_at: vm.created_at,
+                local_port: record.map(|r| r.local_port),
+                t3_server_version: record.and_then(|r| r.t3_server_version.clone()),
+            }
         };
         FleetView {
             // A machine being deleted has already left the fleet.

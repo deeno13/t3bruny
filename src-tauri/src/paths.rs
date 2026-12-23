@@ -11,6 +11,7 @@ pub struct AppPaths {
     cache_dir: PathBuf,
     config_dir: PathBuf,
     cli_dirs: Vec<PathBuf>,
+    t3_bin: PathBuf,
 }
 
 impl AppPaths {
@@ -30,6 +31,7 @@ impl AppPaths {
                 "/usr/local/bin".into(),
                 "/opt/homebrew/bin".into(),
             ],
+            t3_bin: home.join(".t3/bin"),
         })
     }
 
@@ -40,6 +42,7 @@ impl AppPaths {
             cache_dir: root.join("Caches").join(APP_DIR),
             config_dir: root.join("Application Support"),
             cli_dirs: vec![root.join("bin")],
+            t3_bin: root.join(".t3/bin"),
         }
     }
 
@@ -53,6 +56,22 @@ impl AppPaths {
 
     pub fn state_file(&self) -> PathBuf {
         self.data_dir.join("state.json")
+    }
+
+    pub fn catalog_file(&self) -> PathBuf {
+        self.cache_dir.join("catalog.json")
+    }
+
+    /// What is recorded of a T3-Managed Machine's T3 state, all from one T3 server version.
+    pub fn recordings_dir(&self, vm_id: &str) -> PathBuf {
+        let machine = format!("vm-{}", urlencoding::encode(vm_id));
+        self.cache_dir.join("recordings").join(machine)
+    }
+
+    /// The command T3 Code Desktop installs for itself; it runs the app's own version.
+    pub fn t3_desktop_cli(&self) -> PathBuf {
+        self.t3_bin
+            .join(if cfg!(windows) { "t3.cmd" } else { "t3" })
     }
 
     /// The app-owned SSH identity and `known_hosts` (ADR-0003).
