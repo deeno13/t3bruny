@@ -7,6 +7,7 @@ import type {
   Fleet,
   ForeignLease,
   Ide,
+  IdleNudge,
   IdlePolicy,
   McpClient,
   McpStatus,
@@ -33,6 +34,7 @@ export interface Topics {
   telemetry: MetricsSnapshot | null;
   provisioning: Provisioning;
   idlePolicy: IdlePolicy;
+  idleNudge: IdleNudge[];
 }
 
 /** Everything the UI asks of the backend: `ipc.ts` in the app, `mock.ts` in tests and a browser. */
@@ -81,6 +83,9 @@ export interface Bridge {
   setNativeIdlePause(vmId: string, minutes: number | null): Promise<void>;
   startStayAwake(vmId: string, minutes: number): Promise<void>;
   cancelStayAwake(vmId: string): Promise<void>;
+  /** **Pause** and **Snooze 30m**, as answered on an Idle Nudge. */
+  nudgePauseMachine(vmId: string): Promise<void>;
+  nudgeSnoozeMachine(vmId: string): Promise<void>;
 
   getMcpStatus(): Promise<McpStatus>;
   registerMcpClient(client: McpClient): Promise<McpStatus>;

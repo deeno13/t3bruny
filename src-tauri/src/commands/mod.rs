@@ -2,6 +2,7 @@
 //! commands to `handler`.
 
 mod fleet;
+mod idle_nudge;
 mod idle_policy;
 mod launchers;
 mod lifecycle;
@@ -65,6 +66,9 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         idle_policy::set_native_idle_pause,
         idle_policy::start_stay_awake,
         idle_policy::cancel_stay_awake,
+        idle_nudge::get_idle_nudges,
+        idle_nudge::nudge_pause_machine,
+        idle_nudge::nudge_snooze_machine,
         mcp::get_mcp_status,
         mcp::register_mcp_client,
         mcp::set_mcp_port,

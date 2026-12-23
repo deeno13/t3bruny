@@ -3,7 +3,7 @@
 
 use crate::app::App;
 use crate::bruny::{BrunyApiError, BrunyRestClient, Operation, PowerState, Vm, VmAction};
-use crate::contracts::{LeaseCheck, ProxyRuntime, Transport};
+use crate::contracts::{LeaseCheck, ProxyRuntime, Transport, TunnelEndpoint};
 use crate::store::PendingDelete;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::join_all;
@@ -106,6 +106,7 @@ impl App {
             Err(e) => return Err(explain(e)),
         }
         self.wait_for(&client, vm_id, PowerState::Running).await?;
+        self.restart_idle_timer(vm_id);
         self.sync_t3_version_on_wake(vm_id).await;
         Ok(())
     }
@@ -124,6 +125,7 @@ impl App {
         {
             return Ok(PauseOutcome::SkippedForeignLease(lease));
         }
+        self.clear_idle_nudge(vm_id);
         // Nothing to record or ask of a machine that is already frozen.
         if vm.power_state() != PowerState::Paused {
             self.capture_before_pause(vm_id).await;
@@ -232,8 +234,17 @@ impl App {
             transport.close_tunnel(vm_id).await;
         }
         self.proxies.stop(vm_id).await;
+        self.clear_idle_nudge(vm_id);
         self.lifecycle.reap.notify_one();
         Ok(())
+    }
+
+    /// The open tunnel to the machine, if there is one. Opens none.
+    pub(crate) fn tunnel_endpoint(&self, vm_id: &str) -> Option<TunnelEndpoint> {
+        match self.lifecycle.transport.get() {
+            Some(transport) => transport.tunnel_endpoint(vm_id),
+            None => Transport::tunnel_endpoint(&*self.transport, vm_id),
+        }
     }
 
     fn awake(&self, vms: Vec<Vm>) -> Vec<Vm> {

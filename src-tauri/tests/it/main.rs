@@ -5,6 +5,8 @@ mod catalog;
 #[cfg(unix)]
 mod cli;
 mod events;
+#[cfg(unix)]
+mod idle_nudge;
 mod idle_policy;
 #[cfg(unix)]
 mod launchers;

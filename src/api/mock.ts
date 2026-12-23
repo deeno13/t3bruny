@@ -5,6 +5,7 @@ import type { Bridge, Topics } from "./bridge";
 export const DEFAULT_SETTINGS: Settings = {
   launchAtLogin: false,
   planTier: "auto",
+  idleNudgeMinutes: 15,
   billing: {
     hourlyRatesUsd: {
       "tiny-2g": 0.018,
@@ -117,6 +118,7 @@ const TOPICS: Topics = {
     idlePauseMinutes: {},
     stayAwake: {},
   },
+  idleNudge: [],
 };
 
 const mcpStatus = (port: number): McpStatus => ({
@@ -153,6 +155,7 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
   const named = (id: string) => topics.fleet.machines.find((m) => m.id === id)?.name ?? id;
   const setIdlePolicy = (to: Partial<Topics["idlePolicy"]>) => send("idlePolicy", { ...topics.idlePolicy, ...to });
   const pause = (id: string) => change(id, { powerState: "paused", status: "stopped" });
+  const answerNudge = (id: string) => send("idleNudge", topics.idleNudge.filter((n) => n.vmId !== id));
   let mcp = mcpStatus(topics.settings.mcpPort);
   return {
     send,
@@ -321,6 +324,11 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
       const { [vmId]: _, ...stayAwake } = topics.idlePolicy.stayAwake;
       setIdlePolicy({ stayAwake });
     },
+    nudgePauseMachine: async (vmId) => {
+      pause(vmId);
+      answerNudge(vmId);
+    },
+    nudgeSnoozeMachine: async (vmId) => answerNudge(vmId),
     getActivity: async (vmId, limit = 30) =>
       DEFAULT_ACTIVITY.filter((item) => !vmId || item.targetId === vmId).slice(0, limit),
     getMcpStatus: async () => mcp,

@@ -4,6 +4,7 @@ import { BillingSummaryStrip } from "./BillingSummaryStrip";
 import { CleanupWarnings } from "./CleanupWarnings";
 import { Disclaimer } from "./Disclaimer";
 import { Header } from "./Header";
+import { IdleNudgeBanner } from "./IdleNudgeBanner";
 import { PauseAll } from "./PauseAll";
 import { PowerBadge } from "./PowerBadge";
 import { WorkerPoolBanner } from "./WorkerPoolBanner";
@@ -47,6 +48,7 @@ export function FleetView({ fleet, onOpen, onNew, onSettings }: Props) {
         {fleet?.error && <p role="alert">{fleet.error}</p>}
         <CleanupWarnings names={fleet?.cleanupWarnings ?? []} />
         <WorkerPoolBanner />
+        <IdleNudgeBanner />
         {problems.map((problem) => (
           <p key={problem} role="alert">
             {problem}

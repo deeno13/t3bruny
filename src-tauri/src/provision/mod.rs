@@ -4,7 +4,7 @@
 
 mod create;
 mod fork_hygiene;
-mod remote;
+pub(crate) mod remote;
 mod version;
 
 pub use create::{CreatedMachine, NewMachine};

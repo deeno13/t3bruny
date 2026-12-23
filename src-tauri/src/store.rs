@@ -86,6 +86,8 @@ pub struct Settings {
     pub billing: BillingSettings,
     pub launchers: LauncherSettings,
     pub plan_tier: PlanTierOverride,
+    /// How long a running Machine is idle before an Idle Nudge (Trial and unknown plans).
+    pub idle_nudge_minutes: u32,
     /// The loopback port of the embedded MCP server.
     pub mcp_port: u16,
     pub worker_pool: WorkerPoolSettings,
@@ -98,6 +100,7 @@ impl Default for Settings {
             billing: BillingSettings::default(),
             launchers: LauncherSettings::default(),
             plan_tier: PlanTierOverride::default(),
+            idle_nudge_minutes: crate::idle_nudge::DEFAULT_MINUTES,
             mcp_port: crate::mcp::DEFAULT_PORT,
             worker_pool: WorkerPoolSettings::default(),
         }

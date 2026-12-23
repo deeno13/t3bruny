@@ -1,4 +1,5 @@
 export * from "./fleet";
+export * from "./idle-nudge";
 export * from "./idle-policy";
 export * from "./launchers";
 export * from "./lifecycle";

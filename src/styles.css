@@ -173,6 +173,20 @@ section + section {
   text-align: center;
 }
 
+.idle-nudge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.idle-nudge span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
 .machines {
   padding: 6px;
   list-style: none;

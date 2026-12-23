@@ -4,6 +4,7 @@ use crate::app::App;
 use crate::bruny::AuthEnv;
 use crate::clock::SystemClock;
 use crate::commands;
+use crate::idle_nudge::{self, IdleNudgeAction, IdleNudgeNotifier};
 use crate::mcp::McpServer;
 use crate::paths::AppPaths;
 use crate::worker_pool::WorkerPoolLeaseGuard;
@@ -16,6 +17,7 @@ use tauri::{
     WebviewWindow, WindowEvent,
 };
 use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_notification::NotificationExt;
 
 const POPOVER: &str = "popover";
 const TRAY: &str = "main";
@@ -95,8 +97,59 @@ fn start_app(handle: &AppHandle) -> anyhow::Result<()> {
             tracing::warn!("could not start the MCP server: {e:#}");
         }
     });
+    start_idle_nudges(handle, &app);
     tauri::async_runtime::spawn(app.run());
     Ok(())
+}
+
+/// Runs in `setup`, so on the main thread, which the notification delegate needs.
+fn start_idle_nudges(handle: &AppHandle, app: &Arc<App>) {
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let ui = handle.clone();
+    let native = idle_nudge::install_native(
+        Box::new(move |task| {
+            let _ = ui.run_on_main_thread(task);
+        }),
+        events,
+    );
+    let notifier: Arc<dyn IdleNudgeNotifier> = match native {
+        Some(native) => native,
+        None => Arc::new(PlainNotifier(handle.clone())),
+    };
+    app.idle_nudges.set_notifier(notifier);
+    let (handle, app) = (handle.clone(), app.clone());
+    tauri::async_runtime::spawn(async move {
+        while let Some(event) = received.recv().await {
+            if event.action == IdleNudgeAction::OpenApp {
+                let ui = handle.clone();
+                let _ = handle.run_on_main_thread(move || show_popover(&ui, None));
+                continue;
+            }
+            // Apart, so that a slow pause holds up no other click.
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                app.handle_idle_nudge_event(event).await;
+            });
+        }
+    });
+}
+
+/// Without native actions: a notification that only says so. The popover has the buttons.
+struct PlainNotifier(AppHandle);
+
+impl IdleNudgeNotifier for PlainNotifier {
+    fn backend(&self) -> idle_nudge::NotificationBackend {
+        idle_nudge::NotificationBackend::UnbundledFallback
+    }
+
+    fn deliver(&self, nudge: &idle_nudge::IdleNudge) {
+        let shown = self.0.notification().builder().title(nudge.title()).show();
+        if let Err(e) = shown {
+            tracing::warn!("could not show an Idle Nudge: {e}");
+        }
+    }
+
+    fn clear(&self, _vm_id: &str) {}
 }
 
 fn build_tray(handle: &AppHandle) -> tauri::Result<()> {

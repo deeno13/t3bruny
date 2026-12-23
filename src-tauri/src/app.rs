@@ -10,6 +10,7 @@ use crate::contracts::{LeaseGuard, ProxyRuntime};
 use crate::cost::{self, BillingSummary};
 use crate::events::EventsHub;
 use crate::fleet::{Fleet, FleetView};
+use crate::idle_nudge::IdleNudges;
 use crate::idle_policy::IdlePolicy;
 use crate::launchers::LauncherHost;
 use crate::lifecycle::Lifecycle;
@@ -98,6 +99,8 @@ pub struct App {
     /// Process/URL launcher hooks for developer launchers.
     pub launchers: LauncherHost,
     pub(crate) idle_policy: IdlePolicy,
+    /// Trial Idle Nudges and what they are delivered through.
+    pub idle_nudges: IdleNudges,
     pub(crate) env: AuthEnv,
     /// Held while looking for the CLI and credentials, so that happens once at a time.
     connection: tokio::sync::Mutex<Connection>,
@@ -141,6 +144,7 @@ impl App {
                 provisioning: Provisioning::default(),
                 launchers: LauncherHost::default(),
                 idle_policy: IdlePolicy::default(),
+                idle_nudges: IdleNudges::default(),
                 env,
                 connection: Default::default(),
                 fleet: Default::default(),
@@ -169,7 +173,8 @@ impl App {
             events,
             metrics,
             self.run_reaper(),
-            self.run_stay_awake()
+            self.run_stay_awake(),
+            self.run_idle_nudges()
         );
     }
 
@@ -241,6 +246,7 @@ impl App {
             self.events.clear();
             self.telemetry.clear();
             self.idle_policy.clear();
+            self.forget_idle_nudges();
         }
         if connection.view() != before {
             self.emit("setup", &connection.view());
@@ -265,6 +271,7 @@ impl App {
             change(vm);
         }
         self.emit("fleet", &self.fleet());
+        self.prune_idle_nudges();
     }
 
     /// Takes a list just fetched as the fleet. The caller holds `refreshing`.
@@ -274,6 +281,7 @@ impl App {
             refreshed_at: Some(self.clock.now()),
             error: None,
         };
+        self.prune_idle_nudges();
     }
 
     pub(crate) fn cached_vms(&self) -> Vec<Vm> {
@@ -398,6 +406,7 @@ impl App {
         self.emit("settings", &self.settings());
         self.emit("billing", &self.billing_summary());
         self.emit_idle_policy();
+        self.prune_idle_nudges();
         Ok(())
     }
 

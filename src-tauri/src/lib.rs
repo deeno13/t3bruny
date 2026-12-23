@@ -7,6 +7,7 @@ pub mod contracts;
 pub mod cost;
 pub mod events;
 pub mod fleet;
+pub mod idle_nudge;
 pub mod idle_policy;
 pub mod launchers;
 pub mod lifecycle;

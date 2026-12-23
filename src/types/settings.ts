@@ -33,6 +33,8 @@ export interface Settings {
   billing: BillingSettings;
   launchers: LauncherSettings;
   planTier: PlanTierOverride;
+  /** How long a running Machine is idle before an Idle Nudge. */
+  idleNudgeMinutes: number;
   mcpPort: number;
   workerPool: WorkerPoolSettings;
 }

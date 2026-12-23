@@ -50,25 +50,48 @@ impl Probe {
     pub fn is_working(&self) -> bool {
         self.server.is_some() && self.shell.as_ref().is_none_or(has_open_turn)
     }
+
+    /// Whether an Active T3 Turn runs; `None` if the server did not say.
+    pub fn active_turn(&self) -> Option<bool> {
+        self.shell.as_ref().and_then(active_turn)
+    }
 }
 
 fn has_open_turn(shell: &Value) -> bool {
-    const OPEN: [&str; 5] = ["queued", "preparing", "starting", "running", "waiting"];
     let Some(threads) = shell["threads"].as_array() else {
         return true;
     };
-    threads.iter().any(|thread| {
-        let status = thread["status"].as_str().unwrap_or_default();
-        // T3 watches pull requests for as long as they are open.
-        let background = thread["pendingBackgroundTasks"].as_array();
-        let working = background.into_iter().flatten().any(|task| {
-            let id = task["taskId"].as_str().unwrap_or_default();
-            !id.starts_with("pull-request-watch:")
-        });
-        !thread["activeRunId"].is_null()
-            || !thread["activityRunStatus"].is_null()
-            || OPEN.contains(&status)
-            || working
+    threads
+        .iter()
+        .any(|thread| has_open_run(thread) || has_background_work(thread))
+}
+
+/// Whether an Active T3 Turn runs, which one only waiting for the user is not; `None` if `shell`
+/// does not list threads.
+pub(crate) fn active_turn(shell: &Value) -> Option<bool> {
+    let threads = shell["threads"].as_array()?;
+    Some(threads.iter().any(|thread| {
+        let request = &thread["pendingRuntimeRequest"];
+        // An async question the run keeps working past is not blocking.
+        let waits_on_user = !request.is_null() && request["blocking"] != false;
+        has_background_work(thread) || (!waits_on_user && has_open_run(thread))
+    }))
+}
+
+fn has_open_run(thread: &Value) -> bool {
+    const OPEN: [&str; 5] = ["queued", "preparing", "starting", "running", "waiting"];
+    let status = thread["status"].as_str().unwrap_or_default();
+    !thread["activeRunId"].is_null()
+        || !thread["activityRunStatus"].is_null()
+        || OPEN.contains(&status)
+}
+
+fn has_background_work(thread: &Value) -> bool {
+    // T3 watches pull requests for as long as they are open.
+    let background = thread["pendingBackgroundTasks"].as_array();
+    background.into_iter().flatten().any(|task| {
+        let id = task["taskId"].as_str().unwrap_or_default();
+        !id.starts_with("pull-request-watch:")
     })
 }
 
@@ -169,6 +192,20 @@ mod tests {
         assert!(!SCRIPT.contains("0.0.0.0"));
         // It would sign out the machine a fork was made from.
         assert!(!SCRIPT.lines().any(|line| line.contains("\"$t3\" connect")));
+    }
+
+    #[test]
+    fn a_turn_only_waiting_for_the_user_is_not_active() {
+        let active = |thread: Value| active_turn(&json!({ "threads": [thread] }));
+        let waiting = |request: Value| json!({ "status": "waiting", "activeRunId": "run-1", "pendingRuntimeRequest": request });
+        assert_eq!(active(waiting(json!({ "kind": "command" }))), Some(false));
+        assert_eq!(active(waiting(Value::Null)), Some(true));
+        assert_eq!(active(waiting(json!({ "blocking": false }))), Some(true));
+        let mut busy = waiting(json!({ "kind": "command" }));
+        busy["pendingBackgroundTasks"] = json!([{ "taskId": "build" }]);
+        assert_eq!(active(busy), Some(true));
+        assert_eq!(active(json!({ "status": "idle" })), Some(false));
+        assert_eq!(active_turn(&json!({ "error": "unauthorized" })), None);
     }
 
     #[test]

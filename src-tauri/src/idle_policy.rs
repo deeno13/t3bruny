@@ -203,6 +203,7 @@ impl App {
         };
         // Saved first: after a crash in between, the next launch restores an unchanged value.
         self.save_stay_awake(vm_id, Some(entry.clone()))?;
+        self.clear_idle_nudge(vm_id);
         if work && let Err(e) = self.patch_idle_pause(&client, vm_id, Some(0)).await {
             let may_have_applied = e
                 .downcast_ref::<BrunyApiError>()
@@ -352,7 +353,7 @@ impl App {
         self.expire_stay_awake().await
     }
 
-    async fn effective_plan(&self, client: &Arc<BrunyRestClient>) -> PlanTier {
+    pub(crate) async fn effective_plan(&self, client: &Arc<BrunyRestClient>) -> PlanTier {
         let plan_override = self.settings().plan_tier;
         let detected = match plan_override {
             PlanTierOverride::Auto => self.detect_plan(client).await,

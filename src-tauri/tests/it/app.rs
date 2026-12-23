@@ -9,6 +9,7 @@ use t3bruny_lib::app::{App, AuthState};
 use t3bruny_lib::bruny::AuthEnv;
 use t3bruny_lib::clock::FakeClock;
 use t3bruny_lib::contracts::NoPoolLeaseGuard;
+use t3bruny_lib::idle_policy::PlanTierOverride;
 use t3bruny_lib::paths::AppPaths;
 use t3bruny_lib::store::State;
 use tokio::net::TcpStream;
@@ -195,6 +196,10 @@ async fn metrics_poll_stops_when_hidden_and_activity_shares_events_poller() {
     let (app, bruny) = (&desktop.app, &desktop.bruny);
     desktop.install_cli();
     desktop.save_key(KEY);
+    // A Trial plan's Idle Nudge polls metrics in the background, which is not what is timed here.
+    let mut settings = app.settings();
+    settings.plan_tier = PlanTierOverride::WorkAndCompany;
+    app.save_settings(settings).unwrap();
     bruny.on(
         "/v1/vms",
         200,

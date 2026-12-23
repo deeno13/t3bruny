@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useBridge, useTopic } from "../../api/bridge";
-import type { PlanTierOverride } from "../../types";
+import type { PlanTierOverride, Settings } from "../../types";
 import type { SettingsSection } from "../slots";
 
 function IdlePolicySettings() {
@@ -14,6 +14,11 @@ function IdlePolicySettings() {
   const effective =
     policy.effectivePlan === "workAndCompany" ? "Work & Company" : unknown ? "Trial (fail-safe)" : "Trial";
 
+  const save = (change: Partial<Settings>) => {
+    setError(null);
+    bridge.updateSettings({ ...settings, ...change }).catch((reason) => setError(String(reason)));
+  };
+
   return (
     <div className="panel">
       <label className="setting-row">
@@ -21,12 +26,7 @@ function IdlePolicySettings() {
         <select
           aria-label="Plan tier"
           value={settings.planTier}
-          onChange={(event) => {
-            setError(null);
-            bridge
-              .updateSettings({ ...settings, planTier: event.target.value as PlanTierOverride })
-              .catch((reason) => setError(String(reason)));
-          }}
+          onChange={(event) => save({ planTier: event.target.value as PlanTierOverride })}
         >
           <option value="auto">Auto</option>
           <option value="trial">Trial</option>
@@ -37,6 +37,22 @@ function IdlePolicySettings() {
         Effective plan
         <output className="plan-badge">{effective}</output>
       </div>
+      {policy.effectivePlan === "trial" && (
+        <label className="setting-row">
+          Idle Nudge after
+          <select
+            aria-label="Idle Nudge after"
+            value={settings.idleNudgeMinutes}
+            onChange={(event) => save({ idleNudgeMinutes: Number(event.target.value) })}
+          >
+            {[5, 10, 15, 30, 60].map((minutes) => (
+              <option key={minutes} value={minutes}>
+                {minutes} min
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       {error && <p role="alert">{error}</p>}
     </div>
   );
