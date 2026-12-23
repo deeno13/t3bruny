@@ -462,9 +462,11 @@ fn open_url_spec(url: &str) -> LaunchSpec {
     }
     #[cfg(target_os = "windows")]
     {
+        // Invoke rundll32 directly rather than `cmd /C start`, where `&` in query strings
+        // would start another shell command.
         LaunchSpec {
-            program: PathBuf::from("cmd"),
-            args: vec!["/C".into(), "start".into(), "".into(), url.into()],
+            program: PathBuf::from("rundll32"),
+            args: vec!["url.dll,FileProtocolHandler".into(), url.into()],
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

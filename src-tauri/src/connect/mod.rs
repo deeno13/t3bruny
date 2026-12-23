@@ -20,7 +20,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -36,6 +36,25 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(11 * 60);
 /// `t3 up --connect`: restart plus initial relay connection check.
 const UP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const API_TIMEOUT: Duration = Duration::from_secs(15);
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
+static NEXT_LOGIN_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_login_session_id() -> String {
+    let seq = NEXT_LOGIN_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{seq}", std::process::id())
+}
+
+pub(super) async fn stop_remote_login(cli: &crate::bruny::BrunyCli, vm: &Vm, session_id: &str) {
+    let script = stop_login_script(session_id);
+    let cmd = cli.background_command("exec", [vm.name.as_str(), "--", &script]);
+    if let Err(err) = process::run(cmd, "", STOP_TIMEOUT).await {
+        tracing::warn!(
+            "could not stop remote login {session_id} on {}: {err:#}",
+            vm.name
+        );
+    }
+}
 
 /// A sign-in currently running for one Machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -425,12 +444,14 @@ impl App {
         self.ensure_no_active_turn(vm_id)?;
 
         // Phase 1: headless login (cancellable until approved).
-        let login_cmd =
-            cli.background_command("exec", [vm.name.as_str(), "--", CONNECT_LOGIN_SCRIPT]);
+        let session_id = next_login_session_id();
+        let login_script = connect_login_script(&session_id);
+        let login_cmd = cli.background_command("exec", [vm.name.as_str(), "--", &login_script]);
         let mut child = ManagedChild::spawn(login_cmd)?;
         let login_result = cancellable(&cancel, self.follow_connect_login(vm_id, &mut child)).await;
         if let Err(err) = login_result {
             child.stop().await;
+            stop_remote_login(&cli, &vm, &session_id).await;
             return Err(err);
         }
         // Ensure child is fully reaped before running `t3 up`.
@@ -440,10 +461,18 @@ impl App {
         self.set_login_step(vm_id, LoginStep::Finishing, None);
         self.ensure_no_active_turn(vm_id)?;
 
+        // Persist `connect_enabled = true` before invoking `t3 up --connect`: T3 may turn the
+        // route on even if its reachability check or webhook preference call subsequently fails.
+        self.set_connect_enabled(vm_id, true)?;
+
         let up_cmd = cli.background_command("exec", [vm.name.as_str(), "--", CONNECT_UP_SCRIPT]);
-        process::run(up_cmd, "", UP_TIMEOUT)
-            .await
-            .context("T3 Connect setup failed")?;
+        if let Err(err) = process::run(up_cmd, "", UP_TIMEOUT).await {
+            // Reconcile if T3 explicitly reports Connect is still off; otherwise stay fail-safe true.
+            if self.probe_connect_enabled(&cli, &vm).await == Some(false) {
+                let _ = self.set_connect_enabled(vm_id, false);
+            }
+            return Err(err).context("T3 Connect setup failed");
+        }
 
         let token = record
             .proxy
@@ -451,20 +480,11 @@ impl App {
             .context("T3 Code is not set up on this Machine yet")?;
         self.configure_hold_webhooks(vm_id, &token).await?;
 
-        self.store.update(|state| {
-            let entry = state
-                .machines
-                .get_mut(vm_id)
-                .context("the Machine was deleted")?;
-            entry.connect_enabled = true;
-            Ok(())
-        })?;
-        self.emit("fleet", &self.fleet());
         drop(_guard);
         Ok(self.connect_snapshot(vm_id))
     }
 
-    /// Disables T3 Connect on a running T3-Managed Machine: restarts T3 without `--connect`
+    /// Disables T3 Connect on a running T3-Managed Machine: restarts T3 with `--no-connect`
     /// and clears `connect_enabled` on `MachineRecord`.
     pub async fn disable_t3_connect(&self, vm_id: &str) -> Result<ConnectStatus> {
         let _record = self
@@ -492,19 +512,34 @@ impl App {
             cli.background_command("exec", [vm.name.as_str(), "--", CONNECT_DOWN_SCRIPT]);
         process::run(down_cmd, "", UP_TIMEOUT)
             .await
-            .context("failed to restart T3 Code without --connect")?;
+            .context("failed to disable T3 Connect with --no-connect")?;
 
+        self.set_connect_enabled(vm_id, false)?;
+        drop(_guard);
+        Ok(self.connect_snapshot(vm_id))
+    }
+
+    fn set_connect_enabled(&self, vm_id: &str, enabled: bool) -> Result<()> {
         self.store.update(|state| {
             let entry = state
                 .machines
                 .get_mut(vm_id)
                 .context("the Machine was deleted")?;
-            entry.connect_enabled = false;
+            entry.connect_enabled = enabled;
             Ok(())
         })?;
         self.emit("fleet", &self.fleet());
-        drop(_guard);
-        Ok(self.connect_snapshot(vm_id))
+        Ok(())
+    }
+
+    async fn probe_connect_enabled(&self, cli: &crate::bruny::BrunyCli, vm: &Vm) -> Option<bool> {
+        let cmd = cli.background_command("exec", [vm.name.as_str(), "--", CONNECT_STATUS_SCRIPT]);
+        let output = process::run(cmd, "", API_TIMEOUT).await.ok()?;
+        let line = output
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("t3bruny:t3="))?;
+        let value: Value = serde_json::from_str(line).ok()?;
+        value["connect"]["enabled"].as_bool()
     }
 
     pub(super) async fn ensure_vm_running_for_login(
@@ -670,10 +705,44 @@ fn last_non_empty_line(text: &str) -> Option<&str> {
     text.lines().rev().map(str::trim).find(|l| !l.is_empty())
 }
 
-const CONNECT_LOGIN_SCRIPT: &str = r#"export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+fn connect_login_script(session_id: &str) -> String {
+    format!(
+        r#"export XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"
 t3="$HOME/.local/bin/t3"
 [ -x "$t3" ] || t3="$(command -v t3 || echo "$t3")"
-exec "$t3" connect login --headless </dev/null 2>&1"#;
+d="/tmp/t3bruny-login-{session_id}"
+pid=""
+umask 077
+mkdir -p "$d"
+trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null || true; rm -rf "$d"' EXIT
+trap 'exit 1' HUP INT TERM
+[ ! -e "$d/stopped" ] || exit 1
+timeout -k 5 660 "$t3" connect login --headless </dev/null 2>&1 &
+pid=$!
+echo "$pid" > "$d/pid"
+[ ! -e "$d/stopped" ] || exit 1
+wait "$pid""#
+    )
+}
+
+pub(super) fn stop_login_script(session_id: &str) -> String {
+    format!(
+        r#"d="/tmp/t3bruny-login-{session_id}"
+umask 077
+mkdir -p "$d"
+touch "$d/stopped"
+pid="$(cat "$d/pid" 2>/dev/null || true)"
+if [ -n "$pid" ]; then
+  kill "$pid" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  kill -9 "$pid" 2>/dev/null || true
+fi
+rm -rf "$d""#
+    )
+}
 
 const CONNECT_UP_SCRIPT: &str = r#"export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 t3="$HOME/.local/bin/t3"
@@ -683,7 +752,12 @@ t3="$HOME/.local/bin/t3"
 const CONNECT_DOWN_SCRIPT: &str = r#"export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 t3="$HOME/.local/bin/t3"
 [ -x "$t3" ] || t3="$(command -v t3 || echo "$t3")"
-"$t3" up --headless --yes </dev/null 2>&1"#;
+"$t3" up --no-connect --headless --yes </dev/null 2>&1"#;
+
+const CONNECT_STATUS_SCRIPT: &str = r#"export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+t3="$HOME/.local/bin/t3"
+[ -x "$t3" ] || t3="$(command -v t3 || echo "$t3")"
+printf 't3bruny:t3=%s\n' "$("$t3" status --json 2>/dev/null </dev/null | tr -d '\n' || true)""#;
 
 #[cfg(test)]
 mod tests {
@@ -704,8 +778,15 @@ mod tests {
     }
 
     #[test]
-    fn scripts_contain_no_bruny_credentials() {
-        for script in [CONNECT_LOGIN_SCRIPT, CONNECT_UP_SCRIPT, CONNECT_DOWN_SCRIPT] {
+    fn scripts_contain_no_bruny_credentials_and_disable_uses_no_connect() {
+        assert!(CONNECT_DOWN_SCRIPT.contains("--no-connect"));
+        for script in [
+            connect_login_script("test-1"),
+            stop_login_script("test-1"),
+            CONNECT_UP_SCRIPT.to_owned(),
+            CONNECT_DOWN_SCRIPT.to_owned(),
+            CONNECT_STATUS_SCRIPT.to_owned(),
+        ] {
             let lower = script.to_lowercase();
             assert!(!lower.contains("abx_"));
             assert!(!lower.contains("bruny_api_key"));

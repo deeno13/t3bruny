@@ -7,7 +7,8 @@
 //! Credentials are created inside the VM and never copied to the host.
 
 use super::{
-    Cancelled, ConnectStatus, LoginGuard, LoginKind, LoginStep, ManagedChild, cancellable, next_url,
+    Cancelled, ConnectStatus, LoginGuard, LoginKind, LoginStep, ManagedChild, cancellable,
+    next_login_session_id, next_url, stop_remote_login,
 };
 use crate::app::App;
 use crate::bruny::{BrunyCli, Vm};
@@ -137,21 +138,25 @@ pub fn callback_port(url: &str) -> Option<u16> {
 
 /// Builds the remote bash script that launches the provider's CLI OAuth login with a
 /// `$BROWSER` shim so the approval URL prints cleanly on stdout without opening a browser
-/// inside the VM. Cleans up its temp dir and child process on HUP/INT/TERM/EXIT.
-pub(super) fn login_script(provider: AgentProvider) -> String {
+/// inside the VM. Records its PID under `/tmp/t3bruny-login-<session_id>` so host-side
+/// cancellation can terminate the remote process even if `bruny exec` does not forward signals.
+pub(super) fn login_script(provider: AgentProvider, session_id: &str) -> String {
     let login = provider.login_command();
     let script = format!(
-        r#"d="/tmp/t3bruny-login-$$"
+        r#"d="/tmp/t3bruny-login-{session_id}"
 cli=""
 cleanup() {{ [ -n "$cli" ] && kill "$cli" 2>/dev/null || true; rm -rf "$d"; }}
 trap cleanup EXIT HUP INT TERM
 umask 077
 mkdir -p "$d"
+[ ! -e "$d/stopped" ] || exit 1
 mkfifo "$d/url"
 printf '#!/bin/sh\necho "$1" > "%s/url"\n' "$d" > "$d/browser"
 chmod +x "$d/browser"
-BROWSER="$d/browser" script -qfec '{login}' "$d/log" >/dev/null 2>&1 &
+BROWSER="$d/browser" timeout -k 5 660 script -qfec '{login}' "$d/log" >/dev/null 2>&1 &
 cli=$!
+echo "$cli" > "$d/pid"
+[ ! -e "$d/stopped" ] || exit 1
 exec 3<>"$d/url"
 url=""
 while [ -z "$url" ]; do
@@ -265,7 +270,8 @@ impl App {
             return Err(Cancelled.into());
         }
 
-        let script = login_script(provider);
+        let session_id = next_login_session_id();
+        let script = login_script(provider, &session_id);
         let cmd = cli.background_command("exec", [vm.name.as_str(), "--", &script]);
         let mut child = ManagedChild::spawn(cmd)?;
         let result = cancellable(&cancel, async {
@@ -305,6 +311,7 @@ impl App {
 
         if let Err(e) = result {
             child.stop().await;
+            stop_remote_login(&cli, &vm, &session_id).await;
             return Err(e);
         }
         child.stop().await;
@@ -401,8 +408,8 @@ mod tests {
     fn agent_scripts_contain_no_bruny_credentials() {
         for script in [
             DETECT_SCRIPT.to_owned(),
-            login_script(AgentProvider::Claude),
-            login_script(AgentProvider::Codex),
+            login_script(AgentProvider::Claude, "test-1"),
+            login_script(AgentProvider::Codex, "test-2"),
         ] {
             let lower = script.to_lowercase();
             assert!(!lower.contains("abx_"));

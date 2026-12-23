@@ -305,6 +305,14 @@ fn invariant_9_wsl_cli_shim_adds_no_wake_to_background_commands() {
         .collect();
     assert!(args.contains(&"exec".to_owned()));
     assert!(args.contains(&"--no-wake".to_owned()));
+
+    // Windows URL opening must never go through `cmd /C start` (where `&` injects shell commands).
+    let launchers_raw = fs::read_to_string(repo_root().join("src-tauri/src/launchers.rs")).unwrap();
+    let launchers_src = production_source(&launchers_raw);
+    assert!(
+        !launchers_src.contains("PathBuf::from(\"cmd\")"),
+        "launchers.rs must not open URLs through cmd.exe"
+    );
 }
 
 #[test]

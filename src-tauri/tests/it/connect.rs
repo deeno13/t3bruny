@@ -316,8 +316,8 @@ async fn enabling_and_disabling_t3_connect_updates_staleness_and_preferences() {
     echo "connected"
     exit 0
     ;;
-  *"up --headless --yes"*)
-    echo "restarted"
+  *"up --no-connect --headless --yes"*)
+    echo "disconnected"
     exit 0
     ;;
   *)
@@ -395,7 +395,7 @@ esac"#
     assert!(is_stale(&record));
     assert!(rig.app.proxies.machine(VM).unwrap().shows_stale());
 
-    // Disabling restarts T3 without --connect and clears connect_enabled.
+    // Disabling restarts T3 with explicit --no-connect and clears connect_enabled.
     let disabled = rig.app.disable_t3_connect(VM).await.unwrap();
     assert!(!disabled.connect_enabled);
     assert!(disabled.login.is_none());
@@ -405,8 +405,70 @@ esac"#
     assert!(
         calls
             .iter()
-            .any(|c| c.contains("up --headless --yes") && !c.contains("--connect")),
+            .any(|c| c.contains("up --no-connect --headless --yes")),
         "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn failed_enable_keeps_connect_enabled_fail_safe_unless_t3_confirms_off() {
+    let approval = "https://t3.codes/connect/approve?code=PARTIAL-1";
+    // Case 1: `t3 up --connect` fails (e.g., reachability check) while status does NOT confirm off.
+    let cli_fail_unknown = format!(
+        r#"case "$*" in
+  *"connect login --headless"*)
+    echo "Approve here: {approval}"
+    exit 0
+    ;;
+  *"up --connect --headless --yes"*)
+    echo "reachability check failed" >&2
+    exit 1
+    ;;
+  *"status --json"*)
+    echo 't3bruny:t3={{"connect":{{"enabled":true}}}}'
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac"#
+    );
+    let rig = Rig::new("running", &cli_fail_unknown, "exit 0").await;
+    let err = rig.app.enable_t3_connect(VM).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("T3 Connect setup failed"),
+        "{err:#}"
+    );
+    assert!(
+        rig.record().connect_enabled,
+        "must stay fail-safe enabled when T3 Connect may still be live"
+    );
+
+    // Case 2: `t3 up --connect` fails and `t3 status --json` confirms Connect is still off.
+    let cli_fail_confirmed_off = format!(
+        r#"case "$*" in
+  *"connect login --headless"*)
+    echo "Approve here: {approval}"
+    exit 0
+    ;;
+  *"up --connect --headless --yes"*)
+    echo "t3 not installed" >&2
+    exit 1
+    ;;
+  *"status --json"*)
+    echo 't3bruny:t3={{"connect":{{"enabled":false}}}}'
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac"#
+    );
+    let rig_off = Rig::new("running", &cli_fail_confirmed_off, "exit 0").await;
+    assert!(rig_off.app.enable_t3_connect(VM).await.is_err());
+    assert!(
+        !rig_off.record().connect_enabled,
+        "must clear connect_enabled when t3 status --json confirms off"
     );
 }
 
@@ -435,6 +497,9 @@ async fn cancelling_in_flight_t3_connect_login_terminates_child_and_resets_state
         r#"case "$*" in
   *check_claude*)
     printf 't3bruny:claude=none\nt3bruny:codex=none\n'
+    ;;
+  *touch*/stopped*)
+    exit 0
     ;;
   *)
     echo "$$" > "{}"
@@ -467,6 +532,13 @@ esac"#,
     assert!(err.downcast_ref::<Cancelled>().is_some(), "{err:?}");
 
     until("child process stopped", || !is_running(child_pid)).await;
+    assert!(
+        rig.cli_calls()
+            .iter()
+            .any(|c| c.starts_with("exec --no-wake ") && c.contains("touch \"$d/stopped\"")),
+        "cancel must send a --no-wake remote stop script: {:?}",
+        rig.cli_calls()
+    );
     assert!(!rig.record().connect_enabled);
     let status = rig.app.get_connect_status(VM).await.unwrap();
     assert!(status.login.is_none());
@@ -525,6 +597,9 @@ async fn cancelling_agent_oauth_login_uses_hardened_ssh_and_kills_both_processes
         r#"case "$*" in
   *check_claude*)
     printf 't3bruny:claude=dashboard\nt3bruny:codex=none\n'
+    ;;
+  *touch*/stopped*)
+    exit 0
     ;;
   *)
     echo "$$" > "{}"
@@ -610,6 +685,13 @@ esac"#,
 
     until("remote login stopped", || !is_running(login_pid)).await;
     until("ssh forward stopped", || !is_running(ssh_pid)).await;
+    assert!(
+        rig.cli_calls()
+            .iter()
+            .any(|c| c.starts_with("exec --no-wake ") && c.contains("touch \"$d/stopped\"")),
+        "cancel must send a --no-wake remote stop script for agent sign-in: {:?}",
+        rig.cli_calls()
+    );
     assert_eq!(*rig.opened.0.lock().unwrap(), vec![auth_url]);
     assert!(rig.last_connect_event().unwrap()["login"].is_null());
 }
