@@ -20,6 +20,20 @@ An **unofficial** menu bar and system tray control plane for [Bruny](https://bru
 - [docs/adr/](docs/adr/) — Architecture Decision Records
 - [AGENTS.md](AGENTS.md) — Repository engineering rules and invariants
 
+## Development
+
+Needs [Bun](https://bun.sh), Node.js 22+, and stable Rust.
+
+```sh
+bun install
+bun run tauri dev      # the menu bar app
+bun run dev            # the popover in a browser, on mock data
+bun test && bun run typecheck
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+`bun run tauri build --bundles app` makes `t3bruny.app`.
+
 ## License & Attribution
 
 Licensed under the [MIT License](LICENSE). Adapts the T3 sleep-aware proxy and Tauri tray foundations from [paukraft/t3boat](https://github.com/paukraft/t3boat) by Pau Kraft; see [NOTICE](NOTICE).

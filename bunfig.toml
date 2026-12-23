@@ -1,0 +1,3 @@
+[test]
+# `bun test` starts Bun's own runner; the tests are Vitest's.
+preload = ["./scripts/run-vitest.ts"]

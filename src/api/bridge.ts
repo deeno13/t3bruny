@@ -1,0 +1,51 @@
+import { createContext, useContext, useEffect, useState } from "react";
+import type { Fleet, Settings, Setup } from "../types";
+
+/** What the backend sends whenever it changes. */
+export interface Topics {
+  setup: Setup;
+  fleet: Fleet;
+  settings: Settings;
+}
+
+/** Everything the UI asks of the backend: `ipc.ts` in the app, `mock.ts` in tests and a browser. */
+export interface Bridge {
+  get<T extends keyof Topics>(topic: T): Promise<Topics[T]>;
+  subscribe<T extends keyof Topics>(topic: T, listener: (value: Topics[T]) => void): () => void;
+
+  recheckSetup(): Promise<Setup>;
+  installCli(): Promise<Setup>;
+  signIn(apiKey: string): Promise<Setup>;
+  refreshFleet(): Promise<void>;
+  updateSettings(settings: Settings): Promise<void>;
+  openUrl(url: string): Promise<void>;
+}
+
+const BridgeContext = createContext<Bridge | null>(null);
+export const BridgeProvider = BridgeContext.Provider;
+
+export function useBridge(): Bridge {
+  const bridge = useContext(BridgeContext);
+  if (!bridge) throw new Error("useBridge needs a BridgeProvider");
+  return bridge;
+}
+
+/** The topic's current value; null until it is there. */
+export function useTopic<T extends keyof Topics>(topic: T): Topics[T] | null {
+  const bridge = useBridge();
+  const [value, setValue] = useState<Topics[T] | null>(null);
+  useEffect(() => {
+    // Anything sent since is newer than the answer to `get`.
+    let sent = false;
+    const unsubscribe = bridge.subscribe(topic, (next) => {
+      sent = true;
+      setValue(next);
+    });
+    bridge.get(topic).then(
+      (first) => sent || setValue(first),
+      (error) => console.error(`could not load ${topic}`, error),
+    );
+    return unsubscribe;
+  }, [bridge, topic]);
+  return value;
+}

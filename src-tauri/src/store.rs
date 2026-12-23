@@ -1,0 +1,217 @@
+//! Persistent app state: settings and T3-Managed Machines, one JSON file in the app data dir.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Proxy ports. Below 49152, where macOS and Windows start handing out ephemeral ports.
+const PORTS: std::ops::RangeInclusive<u16> = 42700..=49151;
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    pub launch_at_login: bool,
+}
+
+/// A T3-Managed Machine. Every other machine on the account is a Plain VM.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineRecord {
+    pub vm_id: String,
+    pub name: String,
+    /// The loopback port its proxy is served on. T3 Code stores it, so it never changes.
+    pub local_port: u16,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct State {
+    pub settings: Settings,
+    /// By VM id.
+    pub machines: BTreeMap<String, MachineRecord>,
+    /// Ports of deleted machines, never given out again: T3 Code may still list one, and would
+    /// reach a new machine there as the old one.
+    pub retired_ports: BTreeSet<u16>,
+}
+
+pub struct Store {
+    path: PathBuf,
+    state: Mutex<State>,
+}
+
+impl Store {
+    /// Fails on a file it cannot read rather than starting over: that would forget the ports
+    /// already given out.
+    pub fn open(path: PathBuf) -> Result<Self> {
+        let state = match fs::read(&path) {
+            Ok(json) => serde_json::from_slice(&json)
+                .with_context(|| format!("{} is damaged", path.display()))?,
+            Err(e) if e.kind() == ErrorKind::NotFound => State::default(),
+            Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
+        };
+        Ok(Self {
+            path,
+            state: Mutex::new(state),
+        })
+    }
+
+    pub fn read<T>(&self, read: impl FnOnce(&State) -> T) -> T {
+        read(&self.state.lock().unwrap())
+    }
+
+    /// Applies `change` and saves it, or leaves the state as it was if either fails.
+    pub fn update<T>(&self, change: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.clone();
+        let result = change(&mut next)?;
+        write_private(&self.path, &serde_json::to_vec_pretty(&next)?)?;
+        *state = next;
+        Ok(result)
+    }
+
+    /// Makes the VM a T3-Managed Machine with a permanent port, or returns the record it has.
+    pub fn add_machine(&self, vm_id: &str, name: &str) -> Result<MachineRecord> {
+        self.update(|state| {
+            if let Some(record) = state.machines.get(vm_id) {
+                return Ok(record.clone());
+            }
+            let taken = |port: &u16| {
+                state.retired_ports.contains(port)
+                    || state.machines.values().any(|m| m.local_port == *port)
+            };
+            let local_port = PORTS
+                .clone()
+                .find(|port| !taken(port))
+                .context("no proxy port is left")?;
+            let record = MachineRecord {
+                vm_id: vm_id.to_owned(),
+                name: name.to_owned(),
+                local_port,
+            };
+            state.machines.insert(vm_id.to_owned(), record.clone());
+            Ok(record)
+        })
+    }
+
+    /// Forgets the machine and retires its port.
+    pub fn remove_machine(&self, vm_id: &str) -> Result<()> {
+        self.update(|state| {
+            if let Some(record) = state.machines.remove(vm_id) {
+                state.retired_ports.insert(record.local_port);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Replaces the file in one step, readable only by its owner from the start.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("path has no parent")?;
+    fs::create_dir_all(dir)?;
+    let tmp = path.with_extension("tmp");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::AppPaths;
+
+    fn open(paths: &AppPaths) -> Store {
+        Store::open(paths.state_file()).unwrap()
+    }
+
+    #[test]
+    fn deleted_ports_are_never_reused_across_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(root.path());
+        let store = open(&paths);
+        let first = store.add_machine("vm-1", "calm-otter").unwrap();
+        let second = store.add_machine("vm-2", "worker-01").unwrap();
+        assert_eq!((first.local_port, second.local_port), (42700, 42701));
+        store.remove_machine("vm-1").unwrap();
+        store.remove_machine("vm-2").unwrap();
+
+        let store = open(&paths);
+        assert_eq!(
+            store.add_machine("vm-3", "calm-otter").unwrap().local_port,
+            42702
+        );
+        // The same VM adopted again is a new pairing too.
+        assert_eq!(
+            store.add_machine("vm-1", "calm-otter").unwrap().local_port,
+            42703
+        );
+    }
+
+    #[test]
+    fn a_machine_keeps_its_port() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(root.path());
+        let port = open(&paths)
+            .add_machine("vm-1", "calm-otter")
+            .unwrap()
+            .local_port;
+        assert_eq!(
+            open(&paths)
+                .add_machine("vm-1", "renamed")
+                .unwrap()
+                .local_port,
+            port
+        );
+    }
+
+    #[test]
+    fn a_failed_change_leaves_state_and_file_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(root.path());
+        let store = open(&paths);
+        store.add_machine("vm-1", "calm-otter").unwrap();
+        let before = store.read(State::clone);
+        let failed = store.update(|state| -> Result<()> {
+            state.machines.clear();
+            anyhow::bail!("no")
+        });
+        assert!(failed.is_err());
+        assert_eq!(store.read(State::clone), before);
+        assert_eq!(open(&paths).read(State::clone), before);
+    }
+
+    #[test]
+    fn a_damaged_file_is_an_error_and_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let file = AppPaths::under(root.path()).state_file();
+        write_private(&file, b"{ not json").unwrap();
+        assert!(Store::open(file.clone()).is_err());
+        assert_eq!(fs::read(file).unwrap(), b"{ not json");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(root.path());
+        open(&paths).add_machine("vm-1", "calm-otter").unwrap();
+        assert_eq!(
+            fs::metadata(paths.state_file())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+}

@@ -1,0 +1,24 @@
+export type PowerState = "running" | "paused" | "waking" | "pausing" | "other";
+
+export interface Machine {
+  id: string;
+  name: string;
+  region: string;
+  plan: string;
+  image: string;
+  powerState: PowerState;
+  /** Bruny's own word for its state, for a `powerState` of "other". */
+  status: string;
+  locked: boolean;
+  createdAt: string;
+  /** T3-Managed Machines only: the port their proxy is served on. */
+  localPort: number | null;
+}
+
+export interface Fleet {
+  machines: Machine[];
+  /** When Bruny last answered; null before the first answer. */
+  refreshedAt: string | null;
+  /** Why the latest refresh failed; `machines` are then those of the one before. */
+  error: string | null;
+}

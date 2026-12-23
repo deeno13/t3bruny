@@ -1,0 +1,265 @@
+//! The app itself, free of Tauri so tests can run it: what it is connected to, what it knows, and
+//! the polling that keeps that current.
+
+use crate::bruny::{AuthEnv, AuthSource, BrunyApiError, BrunyCli, BrunyRestClient, auth};
+use crate::clock::SharedClock;
+use crate::contracts::LeaseGuard;
+use crate::events::EventsHub;
+use crate::fleet::{Fleet, FleetView};
+use crate::paths::AppPaths;
+use crate::poller::{self, Cadence};
+use crate::process;
+use crate::store::{Settings, Store};
+use anyhow::{Context, Result};
+use serde::Serialize;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
+
+const FLEET: Cadence = Cadence {
+    open: Duration::from_secs(30),
+    hidden: Duration::from_secs(60),
+};
+const EVENTS: Cadence = Cadence {
+    open: Duration::from_secs(60),
+    hidden: Duration::from_secs(120),
+};
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Sends the UI a topic's new value; the topics are in `src/api/ipc.ts`.
+pub type UiEmitter = Box<dyn Fn(&'static str, serde_json::Value) + Send + Sync>;
+
+/// What is still missing before the fleet can be shown.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupView {
+    pub cli_installed: bool,
+    pub auth: AuthState,
+    /// Where the API key came from, if there is one.
+    pub auth_source: Option<AuthSource>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AuthState {
+    #[default]
+    Missing,
+    /// Bruny did not accept the API key.
+    Rejected,
+    SignedIn,
+}
+
+#[derive(Default)]
+struct Connection {
+    cli: Option<BrunyCli>,
+    client: Option<Arc<BrunyRestClient>>,
+    auth: AuthState,
+}
+
+impl Connection {
+    fn is_ready(&self) -> bool {
+        self.cli.is_some() && self.auth == AuthState::SignedIn
+    }
+
+    fn view(&self) -> SetupView {
+        SetupView {
+            cli_installed: self.cli.is_some(),
+            auth: self.auth,
+            auth_source: self.client.as_ref().map(|c| c.credentials().source),
+        }
+    }
+}
+
+pub struct App {
+    pub paths: AppPaths,
+    pub clock: SharedClock,
+    pub store: Store,
+    pub events: EventsHub,
+    pub leases: Arc<dyn LeaseGuard>,
+    env: AuthEnv,
+    /// Held while looking for the CLI and credentials, so that happens once at a time.
+    connection: tokio::sync::Mutex<Connection>,
+    fleet: Mutex<Fleet>,
+    /// Held during a refresh, so an older answer never replaces a newer one.
+    refreshing: tokio::sync::Mutex<()>,
+    popover_open: watch::Sender<bool>,
+    emit: UiEmitter,
+}
+
+impl App {
+    pub fn new(
+        paths: AppPaths,
+        env: AuthEnv,
+        clock: SharedClock,
+        leases: Arc<dyn LeaseGuard>,
+        emit: UiEmitter,
+    ) -> Result<Arc<Self>> {
+        let store = Store::open(paths.state_file())?;
+        Ok(Arc::new(Self {
+            paths,
+            clock,
+            store,
+            events: EventsHub::default(),
+            leases,
+            env,
+            connection: Default::default(),
+            fleet: Default::default(),
+            refreshing: Default::default(),
+            popover_open: watch::Sender::new(false),
+            emit,
+        }))
+    }
+
+    /// Polls for as long as the app runs.
+    pub async fn run(self: Arc<Self>) {
+        let open = || self.popover_open.subscribe();
+        let fleet = poller::run(self.clock.clone(), FLEET, open(), || self.refresh_fleet());
+        let events = poller::run(self.clock.clone(), EVENTS, open(), || self.refresh_events());
+        tokio::join!(fleet, events);
+    }
+
+    pub fn set_popover_open(&self, open: bool) {
+        self.popover_open
+            .send_if_modified(|was| std::mem::replace(was, open) != open);
+    }
+
+    pub async fn setup(&self) -> SetupView {
+        let mut connection = self.connection.lock().await;
+        self.connect(&mut connection).await;
+        connection.view()
+    }
+
+    /// Looks for the CLI and credentials again, trying even a key that was rejected before.
+    pub async fn recheck_setup(&self) -> SetupView {
+        {
+            let mut connection = self.connection.lock().await;
+            connection.cli = None;
+            if connection.auth == AuthState::Rejected {
+                connection.client = None;
+            }
+        }
+        self.refresh_fleet().await;
+        self.setup().await
+    }
+
+    /// Has the `bruny` CLI check and save the key. t3bruny itself never stores it.
+    pub async fn sign_in(&self, api_key: &str) -> Result<SetupView> {
+        let cli = self.cli().await.context("The bruny CLI is not installed")?;
+        let login = cli.background_command("login", [""; 0]);
+        process::run(login, api_key, SIGN_IN_TIMEOUT).await?;
+        Ok(self.recheck_setup().await)
+    }
+
+    pub async fn cli(&self) -> Option<BrunyCli> {
+        let mut connection = self.connection.lock().await;
+        self.connect(&mut connection).await;
+        connection.cli.clone()
+    }
+
+    /// The REST client, once the CLI and an accepted key are there.
+    pub async fn client(&self) -> Option<Arc<BrunyRestClient>> {
+        let mut connection = self.connection.lock().await;
+        self.connect(&mut connection).await;
+        connection.client.clone().filter(|_| connection.is_ready())
+    }
+
+    /// Picks up a CLI or key that has appeared since; nothing to do once both are there.
+    async fn connect(&self, connection: &mut Connection) {
+        if connection.is_ready() {
+            return;
+        }
+        let before = connection.view();
+        connection.cli = auth::locate_cli(&self.env, &self.paths).await;
+        let found = auth::discover(&self.env, &self.paths, connection.cli.as_ref()).await;
+        let current = connection.client.as_ref().map(|c| c.credentials());
+        if found.as_ref() != current {
+            connection.client = found
+                .and_then(|c| BrunyRestClient::new(c).ok())
+                .map(Arc::new);
+            connection.auth = if connection.client.is_some() {
+                AuthState::SignedIn
+            } else {
+                AuthState::Missing
+            };
+            // Both belong to the account of the key before.
+            *self.fleet.lock().unwrap() = Fleet::default();
+            self.events.clear();
+        }
+        if connection.view() != before {
+            self.emit("setup", &connection.view());
+        }
+    }
+
+    pub fn fleet(&self) -> FleetView {
+        let fleet = self.fleet.lock().unwrap();
+        self.store.read(|state| fleet.view(&state.machines))
+    }
+
+    /// Asks Bruny for the fleet, which wakes nothing. Answers how long to leave Bruny alone, if
+    /// it said so.
+    pub async fn refresh_fleet(&self) -> Option<Duration> {
+        let _refreshing = self.refreshing.lock().await;
+        let client = self.client().await?;
+        let retry_after = match client.list_vms().await {
+            Ok(vms) => {
+                let refreshed_at = Some(self.clock.now());
+                *self.fleet.lock().unwrap() = Fleet {
+                    vms,
+                    refreshed_at,
+                    error: None,
+                };
+                None
+            }
+            Err(e) => {
+                tracing::warn!("could not refresh the fleet: {e}");
+                self.fleet.lock().unwrap().error = Some(e.to_string());
+                self.reject_key(&client, &e).await;
+                e.retry_after()
+            }
+        };
+        self.emit("fleet", &self.fleet());
+        retry_after
+    }
+
+    async fn refresh_events(&self) -> Option<Duration> {
+        let client = self.client().await?;
+        let error = self.events.poll(&client).await.err()?;
+        tracing::warn!("could not refresh events: {error}");
+        self.reject_key(&client, &error).await;
+        error.retry_after()
+    }
+
+    /// After a 401, back to onboarding, unless another key has been picked up meanwhile.
+    async fn reject_key(&self, client: &Arc<BrunyRestClient>, error: &BrunyApiError) {
+        let mut connection = self.connection.lock().await;
+        let current = connection
+            .client
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, client));
+        if matches!(error, BrunyApiError::Unauthorized) && current {
+            connection.auth = AuthState::Rejected;
+            self.emit("setup", &connection.view());
+        }
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.store.read(|state| state.settings.clone())
+    }
+
+    pub fn save_settings(&self, settings: Settings) -> Result<()> {
+        self.store.update(|state| {
+            state.settings = settings;
+            Ok(())
+        })?;
+        self.emit("settings", &self.settings());
+        Ok(())
+    }
+
+    /// Tells the UI a topic's new value.
+    pub fn emit<T: Serialize>(&self, topic: &'static str, value: &T) {
+        match serde_json::to_value(value) {
+            Ok(value) => (self.emit)(topic, value),
+            Err(e) => tracing::error!("could not send {topic} to the UI: {e}"),
+        }
+    }
+}

@@ -1,0 +1,103 @@
+//! Every location t3bruny reads or writes, in one place so tests can move them all to a temp dir.
+
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+
+const APP_DIR: &str = "dev.t3bruny.app";
+
+#[derive(Clone, Debug)]
+pub struct AppPaths {
+    data_dir: PathBuf,
+    cache_dir: PathBuf,
+    config_dir: PathBuf,
+    cli_dirs: Vec<PathBuf>,
+}
+
+impl AppPaths {
+    /// The current user's locations on this platform.
+    pub fn for_user() -> Result<Self> {
+        let home = dirs::home_dir().context("no home directory")?;
+        Ok(Self {
+            data_dir: dirs::data_dir()
+                .context("no app data directory")?
+                .join(APP_DIR),
+            cache_dir: dirs::cache_dir()
+                .context("no cache directory")?
+                .join(APP_DIR),
+            config_dir: dirs::config_dir().context("no config directory")?,
+            cli_dirs: vec![
+                home.join(".local/bin"),
+                "/usr/local/bin".into(),
+                "/opt/homebrew/bin".into(),
+            ],
+        })
+    }
+
+    /// Everything below `root`, for tests.
+    pub fn under(root: &Path) -> Self {
+        Self {
+            data_dir: root.join("Application Support").join(APP_DIR),
+            cache_dir: root.join("Caches").join(APP_DIR),
+            config_dir: root.join("Application Support"),
+            cli_dirs: vec![root.join("bin")],
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    pub fn state_file(&self) -> PathBuf {
+        self.data_dir.join("state.json")
+    }
+
+    /// The app-owned SSH identity and `known_hosts` (ADR-0003).
+    pub fn ssh_dir(&self) -> PathBuf {
+        self.data_dir.join("ssh")
+    }
+
+    /// The `bruny` CLI's own config: `~/Library/Application Support/bruny/config.json` on macOS,
+    /// `~/.config/bruny/config.json` on Linux. One inside WSL is read through `wsl.exe` instead.
+    pub fn bruny_cli_config(&self) -> PathBuf {
+        self.config_dir.join("bruny").join("config.json")
+    }
+
+    /// Where the `bruny` installer puts the CLI. GUI apps don't inherit the shell's `PATH`.
+    pub fn cli_dirs(&self) -> &[PathBuf] {
+        &self.cli_dirs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_paths_stay_under_their_root() {
+        let root = Path::new("/tmp/t3bruny-test");
+        let paths = AppPaths::under(root);
+        for path in [
+            paths.state_file(),
+            paths.ssh_dir(),
+            paths.cache_dir().into(),
+            paths.bruny_cli_config(),
+        ] {
+            assert!(path.starts_with(root), "{}", path.display());
+        }
+        assert!(paths.ssh_dir().starts_with(paths.data_dir()));
+    }
+
+    #[test]
+    fn user_paths_match_the_bruny_cli_config_location() {
+        let config = AppPaths::for_user().unwrap().bruny_cli_config();
+        if cfg!(target_os = "macos") {
+            assert!(config.ends_with("Library/Application Support/bruny/config.json"));
+        } else {
+            assert!(config.ends_with("bruny/config.json"));
+        }
+    }
+}
