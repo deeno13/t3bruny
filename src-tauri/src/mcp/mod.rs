@@ -1,0 +1,292 @@
+//! The embedded MCP server coding agents on this computer drive t3bruny through (ADR-0005):
+//! streamable HTTP on 127.0.0.1, one JSON response per request. Local processes are trusted; the
+//! `Origin` and `Host` checks keep web pages out. Adapted from t3boat (see NOTICE).
+
+pub mod clients;
+pub mod tools;
+
+use crate::app::App;
+use crate::process::redact;
+use anyhow::{Context, Result, bail};
+use axum::body::Bytes;
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::http::header::{HOST, ORIGIN};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use clients::{Client, ClientConfigs, ClientStatus};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, oneshot};
+use tools::Tool;
+
+/// Just below the Sleep-Aware Proxy's ports.
+pub const DEFAULT_PORT: u16 = 42699;
+const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+/// Longer calls answer early and finish in the background, under clients' tool timeouts
+/// (Codex: 60 s).
+const WAIT: Duration = Duration::from_secs(40);
+const INSTRUCTIONS: &str = "t3bruny manages the user's Bruny cloud machines. Address a machine by \
+its name or id from list_machines. A Paused machine costs no compute and keeps its memory and \
+disk; wake_machine starts it and the user pays while it runs.";
+
+/// What Settings shows of the server.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpStatus {
+    pub port: u16,
+    pub endpoint: String,
+    /// Why the server is not listening.
+    pub error: Option<String>,
+    pub clients: Vec<ClientStatus>,
+}
+
+pub fn endpoint(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/mcp")
+}
+
+/// What a request is answered from.
+struct Service {
+    app: Arc<App>,
+    tools: Vec<Tool>,
+    wait: Duration,
+}
+
+#[derive(Default)]
+struct Listening {
+    /// The port served, and what stops serving it when dropped.
+    server: Option<(u16, oneshot::Sender<()>)>,
+    error: Option<String>,
+}
+
+pub struct McpServer {
+    service: Arc<Service>,
+    listening: Mutex<Listening>,
+}
+
+impl McpServer {
+    pub fn new(app: Arc<App>) -> Arc<Self> {
+        Self::with_tools(app, tools::core(), WAIT)
+    }
+
+    /// With these tools, each given `wait` to answer in.
+    pub fn with_tools(app: Arc<App>, tools: Vec<Tool>, wait: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            service: Arc::new(Service { app, tools, wait }),
+            listening: Mutex::default(),
+        })
+    }
+
+    /// Serves on the port in Settings.
+    pub async fn start(&self) -> Result<SocketAddr> {
+        let mut listening = self.listening.lock().await;
+        let port = self.service.app.settings().mcp_port;
+        match self.bind(port).await {
+            Ok((address, stop)) => {
+                *listening = Listening {
+                    server: Some((address.port(), stop)),
+                    error: None,
+                };
+                Ok(address)
+            }
+            Err(e) => {
+                listening.error = Some(format!("{e:#}"));
+                Err(e)
+            }
+        }
+    }
+
+    /// Moves to another port and saves it, staying where it was if that one cannot be had.
+    pub async fn set_port(&self, port: u16) -> Result<McpStatus> {
+        if port == 0 {
+            bail!("The port must be between 1 and 65535");
+        }
+        {
+            let mut listening = self.listening.lock().await;
+            let served = listening.server.as_ref().map(|(port, _)| *port);
+            let server = match served == Some(port) {
+                true => None,
+                false => Some(self.bind(port).await?),
+            };
+            let mut settings = self.service.app.settings();
+            settings.mcp_port = port;
+            self.service.app.save_settings(settings)?;
+            if let Some((address, stop)) = server {
+                *listening = Listening {
+                    server: Some((address.port(), stop)),
+                    error: None,
+                };
+            }
+        }
+        Ok(self.status().await)
+    }
+
+    pub async fn status(&self) -> McpStatus {
+        let listening = self.listening.lock().await;
+        let served = listening.server.as_ref().map(|(port, _)| *port);
+        let port = served.unwrap_or_else(|| self.service.app.settings().mcp_port);
+        let endpoint = endpoint(port);
+        McpStatus {
+            port,
+            clients: ClientConfigs::new(&self.service.app.paths).status(&endpoint),
+            endpoint,
+            error: listening.error.clone(),
+        }
+    }
+
+    /// Adds this server to the agent's user config.
+    pub async fn register(&self, client: Client) -> Result<McpStatus> {
+        let endpoint = self.status().await.endpoint;
+        ClientConfigs::new(&self.service.app.paths).register(client, &endpoint)?;
+        Ok(self.status().await)
+    }
+
+    /// Loopback only, whatever the port.
+    async fn bind(&self, port: u16) -> Result<(SocketAddr, oneshot::Sender<()>)> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .await
+            .with_context(|| format!("could not listen on 127.0.0.1:{port}"))?;
+        let address = listener.local_addr()?;
+        let router = router(self.service.clone());
+        let (stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let served = axum::serve(listener, router).with_graceful_shutdown(async {
+                let _ = stopped.await;
+            });
+            if let Err(e) = served.await {
+                tracing::error!("the MCP server stopped: {e}");
+            }
+        });
+        Ok((address, stop))
+    }
+}
+
+/// Only POST is routed, so GET and DELETE get 405: there is no event stream or session.
+fn router(service: Arc<Service>) -> Router {
+    Router::new()
+        .route("/mcp", post(handle))
+        // Around everything, unknown paths and methods included.
+        .layer(middleware::from_fn(local_only))
+        .with_state(service)
+}
+
+/// Keeps web pages out: a browser sends `Origin` with its requests and an agent does not, and a
+/// loopback `Host` blocks DNS rebinding.
+async fn local_only(request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let mut hosts = headers.get_all(HOST).iter();
+    let local_host = matches!(
+        (hosts.next(), hosts.next()),
+        (Some(host), None) if host.to_str().is_ok_and(is_loopback)
+    );
+    // A request line naming a host overrides the header.
+    let local_target = request
+        .uri()
+        .authority()
+        .is_none_or(|a| is_loopback(a.as_str()));
+    if headers.contains_key(ORIGIN) || !local_host || !local_target {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+/// `127.0.0.1`, `localhost` or `[::1]`, with or without a port.
+fn is_loopback(authority: &str) -> bool {
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => (host, Some(port)),
+        _ => (authority, None),
+    };
+    port.is_none_or(|port| port.parse::<u16>().is_ok())
+        && (host == "127.0.0.1" || host == "[::1]" || host.eq_ignore_ascii_case("localhost"))
+}
+
+async fn handle(State(service): State<Arc<Service>>, body: Bytes) -> Response {
+    let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+        return Json(reply(Value::Null, Err((-32700, "parse error".into())))).into_response();
+    };
+    if !message.is_object() {
+        return Json(reply(Value::Null, Err((-32600, "invalid request".into())))).into_response();
+    }
+    // Notifications, and answers to requests, get no reply.
+    let (Some(id), Some(method)) = (message.get("id"), message["method"].as_str()) else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let result = service.dispatch(method, &message["params"]).await;
+    Json(reply(id.clone(), result)).into_response()
+}
+
+type RpcResult = Result<Value, (i64, String)>;
+
+fn reply(id: Value, result: RpcResult) -> Value {
+    match result {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, message)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message },
+        }),
+    }
+}
+
+impl Service {
+    async fn dispatch(&self, method: &str, params: &Value) -> RpcResult {
+        match method {
+            "initialize" => Ok(initialize(params)),
+            "ping" => Ok(json!({})),
+            "tools/list" => {
+                let tools: Vec<Value> = self.tools.iter().map(Tool::describe).collect();
+                Ok(json!({ "tools": tools }))
+            }
+            "tools/call" => self.call(params).await,
+            method => Err((-32601, format!("unknown method {method}"))),
+        }
+    }
+
+    async fn call(&self, params: &Value) -> RpcResult {
+        let name = params["name"].as_str().unwrap_or_default();
+        let Some(tool) = self.tools.iter().find(|tool| tool.name == name) else {
+            return Err((-32602, format!("unknown tool {name}")));
+        };
+        let run = (tool.run)(self.app.clone(), params["arguments"].clone());
+        // Detached, so a client that gives up does not leave a wake or pause halfway.
+        let tool_name = tool.name;
+        let task = tokio::spawn(async move {
+            run.await.map_err(|e| {
+                let why = redact(&format!("{e:#}"));
+                tracing::warn!("the MCP tool {tool_name} failed: {why}");
+                why
+            })
+        });
+        let (text, failed) = match tokio::time::timeout(self.wait, task).await {
+            Ok(Ok(Ok(text))) => (text, false),
+            Ok(Ok(Err(why))) => (why, true),
+            Ok(Err(e)) => (format!("{name} stopped unexpectedly: {e}"), true),
+            Err(_) => (
+                "Still running in the background; list_machines shows the machine's state.".into(),
+                false,
+            ),
+        };
+        Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": failed }))
+    }
+}
+
+fn initialize(params: &Value) -> Value {
+    let asked = params["protocolVersion"].as_str().unwrap_or_default();
+    let version = PROTOCOL_VERSIONS
+        .iter()
+        .find(|v| **v == asked)
+        .unwrap_or(&DEFAULT_PROTOCOL_VERSION);
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": clients::NAME, "version": env!("CARGO_PKG_VERSION") },
+        "instructions": INSTRUCTIONS,
+    })
+}

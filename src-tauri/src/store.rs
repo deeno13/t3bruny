@@ -79,13 +79,27 @@ pub struct LauncherSettings {
     pub ssh_config_consent_granted: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub launch_at_login: bool,
     pub billing: BillingSettings,
     pub launchers: LauncherSettings,
     pub plan_tier: PlanTierOverride,
+    /// The loopback port of the embedded MCP server.
+    pub mcp_port: u16,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            launch_at_login: false,
+            billing: BillingSettings::default(),
+            launchers: LauncherSettings::default(),
+            plan_tier: PlanTierOverride::default(),
+            mcp_port: crate::mcp::DEFAULT_PORT,
+        }
+    }
 }
 
 /// A credential kept out of debug output.

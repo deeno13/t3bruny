@@ -8,3 +8,4 @@ export * from "./port-links";
 export * from "./provision";
 export * from "./sync";
 export * from "./telemetry";
+export * from "./mcp";

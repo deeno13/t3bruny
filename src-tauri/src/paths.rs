@@ -7,6 +7,7 @@ const APP_DIR: &str = "dev.t3bruny.app";
 
 #[derive(Clone, Debug)]
 pub struct AppPaths {
+    home_dir: PathBuf,
     data_dir: PathBuf,
     cache_dir: PathBuf,
     config_dir: PathBuf,
@@ -19,6 +20,7 @@ impl AppPaths {
     pub fn for_user() -> Result<Self> {
         let home = dirs::home_dir().context("no home directory")?;
         Ok(Self {
+            home_dir: home.clone(),
             data_dir: dirs::data_dir()
                 .context("no app data directory")?
                 .join(APP_DIR),
@@ -38,12 +40,18 @@ impl AppPaths {
     /// Everything below `root`, for tests.
     pub fn under(root: &Path) -> Self {
         Self {
+            home_dir: root.join("home"),
             data_dir: root.join("Application Support").join(APP_DIR),
             cache_dir: root.join("Caches").join(APP_DIR),
             config_dir: root.join("Application Support"),
             cli_dirs: vec![root.join("bin")],
             t3_bin: root.join(".t3/bin"),
         }
+    }
+
+    /// Where coding agents keep their config files.
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -104,6 +112,7 @@ mod tests {
             paths.ssh_dir(),
             paths.cache_dir().into(),
             paths.bruny_cli_config(),
+            paths.home_dir().into(),
         ] {
             assert!(path.starts_with(root), "{}", path.display());
         }

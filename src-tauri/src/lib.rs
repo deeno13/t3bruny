@@ -10,6 +10,7 @@ pub mod fleet;
 pub mod idle_policy;
 pub mod launchers;
 pub mod lifecycle;
+pub mod mcp;
 pub mod paths;
 pub mod poller;
 pub mod port_links;

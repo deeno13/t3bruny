@@ -8,6 +8,8 @@ import type {
   ForeignLease,
   Ide,
   IdlePolicy,
+  McpClient,
+  McpStatus,
   MetricsSnapshot,
   NewMachine,
   PauseAllSummary,
@@ -77,6 +79,10 @@ export interface Bridge {
   setNativeIdlePause(vmId: string, minutes: number | null): Promise<void>;
   startStayAwake(vmId: string, minutes: number): Promise<void>;
   cancelStayAwake(vmId: string): Promise<void>;
+
+  getMcpStatus(): Promise<McpStatus>;
+  registerMcpClient(client: McpClient): Promise<McpStatus>;
+  setMcpPort(port: number): Promise<McpStatus>;
 }
 
 const BridgeContext = createContext<Bridge | null>(null);

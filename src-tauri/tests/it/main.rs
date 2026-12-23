@@ -12,6 +12,8 @@ mod launchers;
 mod lifecycle;
 mod live;
 #[cfg(unix)]
+mod mcp;
+#[cfg(unix)]
 mod port_links;
 #[cfg(unix)]
 mod provision;

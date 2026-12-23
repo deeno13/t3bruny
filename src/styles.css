@@ -776,6 +776,11 @@ dialog::backdrop {
   accent-color: var(--accent);
 }
 
+.mcp [role="alert"] {
+  padding: 0;
+  font-size: 12px;
+}
+
 .rates-group {
   display: grid;
   gap: 2px;

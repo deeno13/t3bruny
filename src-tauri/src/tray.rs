@@ -5,6 +5,7 @@ use crate::bruny::AuthEnv;
 use crate::clock::SystemClock;
 use crate::commands;
 use crate::contracts::NoPoolLeaseGuard;
+use crate::mcp::McpServer;
 use crate::paths::AppPaths;
 use std::sync::Arc;
 use tauri::image::Image;
@@ -85,6 +86,13 @@ fn start_app(handle: &AppHandle) -> anyhow::Result<()> {
         tracing::warn!("could not set launch at login: {e}");
     }
     handle.manage(app.clone());
+    let mcp = McpServer::new(app.clone());
+    handle.manage(mcp.clone());
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = mcp.start().await {
+            tracing::warn!("could not start the MCP server: {e:#}");
+        }
+    });
     tauri::async_runtime::spawn(app.run());
     Ok(())
 }

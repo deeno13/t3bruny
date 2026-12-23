@@ -3376,6 +3376,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
+ "indexmap 2.15.0",
  "itoa",
  "memchr",
  "serde",
@@ -3766,6 +3768,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tokio-tungstenite 0.26.2",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -4367,6 +4370,7 @@ dependencies = [
  "indexmap 2.15.0",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

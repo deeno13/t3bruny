@@ -55,4 +55,7 @@ export const ipc: Bridge = {
   setNativeIdlePause: (vmId, minutes) => invoke("set_native_idle_pause", { vmId, minutes }),
   startStayAwake: (vmId, minutes) => invoke("start_stay_awake", { vmId, minutes }),
   cancelStayAwake: (vmId) => invoke("cancel_stay_awake", { vmId }),
+  getMcpStatus: () => invoke("get_mcp_status"),
+  registerMcpClient: (client) => invoke("register_mcp_client", { client }),
+  setMcpPort: (port) => invoke("set_mcp_port", { port }),
 };

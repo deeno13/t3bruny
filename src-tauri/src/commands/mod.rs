@@ -5,6 +5,7 @@ mod fleet;
 mod idle_policy;
 mod launchers;
 mod lifecycle;
+mod mcp;
 mod port_links;
 mod provision;
 mod settings;
@@ -63,5 +64,8 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         idle_policy::set_native_idle_pause,
         idle_policy::start_stay_awake,
         idle_policy::cancel_stay_awake,
+        mcp::get_mcp_status,
+        mcp::register_mcp_client,
+        mcp::set_mcp_port,
     ]
 }

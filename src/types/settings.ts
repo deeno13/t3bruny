@@ -23,4 +23,5 @@ export interface Settings {
   billing: BillingSettings;
   launchers: LauncherSettings;
   planTier: PlanTierOverride;
+  mcpPort: number;
 }

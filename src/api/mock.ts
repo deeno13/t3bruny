@@ -1,5 +1,5 @@
 import { BILLING_URL } from "../format";
-import type { ActivityItem, Catalog, Machine, PortLink, Settings, StayAwake } from "../types";
+import type { ActivityItem, Catalog, Machine, McpStatus, PortLink, Settings, StayAwake } from "../types";
 import type { Bridge, Topics } from "./bridge";
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -23,6 +23,7 @@ export const DEFAULT_SETTINGS: Settings = {
     preferredTerminal: "auto",
     sshConfigConsentGranted: false,
   },
+  mcpPort: 42699,
 };
 
 export function mockMachine(machine: Partial<Machine> & { name: string }): Machine {
@@ -110,6 +111,17 @@ const TOPICS: Topics = {
   },
 };
 
+const mcpStatus = (port: number): McpStatus => ({
+  port,
+  endpoint: `http://127.0.0.1:${port}/mcp`,
+  error: null,
+  clients: (["claudeCode", "codex", "antigravity"] as const).map((client) => ({
+    client,
+    registered: false,
+    error: null,
+  })),
+});
+
 export interface MockBridge extends Bridge {
   /** Sends a topic's new value, as the backend would. */
   send<T extends keyof Topics>(topic: T, value: Topics[T]): void;
@@ -133,6 +145,7 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
   const named = (id: string) => topics.fleet.machines.find((m) => m.id === id)?.name ?? id;
   const setIdlePolicy = (to: Partial<Topics["idlePolicy"]>) => send("idlePolicy", { ...topics.idlePolicy, ...to });
   const pause = (id: string) => change(id, { powerState: "paused", status: "stopped" });
+  let mcp = mcpStatus(topics.settings.mcpPort);
   return {
     send,
     get: async (topic) => topics[topic],
@@ -302,5 +315,17 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
     },
     getActivity: async (vmId, limit = 30) =>
       DEFAULT_ACTIVITY.filter((item) => !vmId || item.targetId === vmId).slice(0, limit),
+    getMcpStatus: async () => mcp,
+    registerMcpClient: async (client) => {
+      const clients = mcp.clients.map((c) => (c.client === client ? { ...c, registered: true } : c));
+      mcp = { ...mcp, clients };
+      return mcp;
+    },
+    setMcpPort: async (port) => {
+      // Registrations still name the old port.
+      mcp = mcpStatus(port);
+      send("settings", { ...topics.settings, mcpPort: port });
+      return mcp;
+    },
   };
 }
