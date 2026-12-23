@@ -2,6 +2,7 @@
 //! commands to `handler`.
 
 mod fleet;
+mod idle_policy;
 mod launchers;
 mod lifecycle;
 mod port_links;
@@ -58,5 +59,9 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         telemetry::watch_vm_metrics,
         telemetry::get_activity,
         telemetry::get_billing_summary,
+        idle_policy::get_idle_policy_state,
+        idle_policy::set_native_idle_pause,
+        idle_policy::start_stay_awake,
+        idle_policy::cancel_stay_awake,
     ]
 }

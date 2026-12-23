@@ -10,6 +10,7 @@ use crate::contracts::{LeaseGuard, ProxyRuntime};
 use crate::cost::{self, BillingSummary};
 use crate::events::EventsHub;
 use crate::fleet::{Fleet, FleetView};
+use crate::idle_policy::IdlePolicy;
 use crate::launchers::LauncherHost;
 use crate::lifecycle::Lifecycle;
 use crate::paths::AppPaths;
@@ -96,6 +97,7 @@ pub struct App {
     pub(crate) provisioning: Provisioning,
     /// Process/URL launcher hooks for developer launchers.
     pub launchers: LauncherHost,
+    pub(crate) idle_policy: IdlePolicy,
     env: AuthEnv,
     /// Held while looking for the CLI and credentials, so that happens once at a time.
     connection: tokio::sync::Mutex<Connection>,
@@ -138,6 +140,7 @@ impl App {
                 catalog,
                 provisioning: Provisioning::default(),
                 launchers: LauncherHost::default(),
+                idle_policy: IdlePolicy::default(),
                 env,
                 connection: Default::default(),
                 fleet: Default::default(),
@@ -161,7 +164,13 @@ impl App {
             |vm_id| self.telemetry.snapshot(vm_id).map(|s| s.fetched_at),
             |vm_id| self.refresh_metrics(vm_id),
         );
-        tokio::join!(fleet, events, metrics, self.run_reaper());
+        tokio::join!(
+            fleet,
+            events,
+            metrics,
+            self.run_reaper(),
+            self.run_stay_awake()
+        );
     }
 
     pub fn set_popover_open(&self, open: bool) {
@@ -231,6 +240,7 @@ impl App {
             *self.fleet.lock().unwrap() = Fleet::default();
             self.events.clear();
             self.telemetry.clear();
+            self.idle_policy.clear();
         }
         if connection.view() != before {
             self.emit("setup", &connection.view());
@@ -289,6 +299,7 @@ impl App {
         };
         self.emit("fleet", &self.fleet());
         self.emit("billing", &self.billing_summary());
+        self.emit_idle_policy();
         retry_after
     }
 
@@ -386,6 +397,7 @@ impl App {
         })?;
         self.emit("settings", &self.settings());
         self.emit("billing", &self.billing_summary());
+        self.emit_idle_policy();
         Ok(())
     }
 

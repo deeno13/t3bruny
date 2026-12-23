@@ -10,6 +10,7 @@ const GET = {
   billing: "get_billing_summary",
   telemetry: "get_vm_metrics",
   provisioning: "get_provisioning",
+  idlePolicy: "get_idle_policy_state",
 } as const;
 
 export const ipc: Bridge = {
@@ -51,4 +52,7 @@ export const ipc: Bridge = {
     invoke("launch_ide", { vmId, ide, grantSshConfigConsent }),
   watchVmMetrics: (vmId) => invoke("watch_vm_metrics", { vmId }),
   getActivity: (vmId = null, limit = 30) => invoke("get_activity", { vmId, limit }),
+  setNativeIdlePause: (vmId, minutes) => invoke("set_native_idle_pause", { vmId, minutes }),
+  startStayAwake: (vmId, minutes) => invoke("start_stay_awake", { vmId, minutes }),
+  cancelStayAwake: (vmId) => invoke("cancel_stay_awake", { vmId }),
 };

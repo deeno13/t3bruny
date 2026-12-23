@@ -7,6 +7,7 @@ import type {
   Fleet,
   ForeignLease,
   Ide,
+  IdlePolicy,
   MetricsSnapshot,
   NewMachine,
   PauseAllSummary,
@@ -27,6 +28,7 @@ export interface Topics {
   billing: BillingSummary;
   telemetry: MetricsSnapshot | null;
   provisioning: Provisioning;
+  idlePolicy: IdlePolicy;
 }
 
 /** Everything the UI asks of the backend: `ipc.ts` in the app, `mock.ts` in tests and a browser. */
@@ -71,6 +73,10 @@ export interface Bridge {
   launchIde(vmId: string, ide: Ide, grantSshConfigConsent: boolean): Promise<void>;
   watchVmMetrics(vmId: string | null): Promise<MetricsSnapshot | null>;
   getActivity(vmId?: string | null, limit?: number): Promise<ActivityItem[]>;
+  /** null is the account's default, 0 is never. */
+  setNativeIdlePause(vmId: string, minutes: number | null): Promise<void>;
+  startStayAwake(vmId: string, minutes: number): Promise<void>;
+  cancelStayAwake(vmId: string): Promise<void>;
 }
 
 const BridgeContext = createContext<Bridge | null>(null);

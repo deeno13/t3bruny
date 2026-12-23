@@ -240,6 +240,24 @@ impl BrunyRestClient {
         Ok(self.page("images", None).await?.items)
     }
 
+    /// The signed-in account, as `bruny whoami` reads it.
+    pub async fn me(&self) -> Result<serde_json::Value, BrunyApiError> {
+        self.send(self.get("me")).await
+    }
+
+    /// Sets the machine's own idle time: `null` is the account's default and 0 is never.
+    pub async fn patch_idle_pause(
+        &self,
+        vm_id: &str,
+        idle_pause_minutes: Option<u32>,
+    ) -> Result<(), BrunyApiError> {
+        let path = format!("vms/{}", urlencoding::encode(vm_id));
+        let request = self
+            .request(Method::PATCH, &path)
+            .json(&serde_json::json!({ "idle_pause_minutes": idle_pause_minutes }));
+        self.send::<serde::de::IgnoredAny>(request).await.map(drop)
+    }
+
     async fn page<T: DeserializeOwned>(
         &self,
         path: &str,

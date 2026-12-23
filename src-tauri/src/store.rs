@@ -1,5 +1,6 @@
 //! Persistent app state: settings and T3-Managed Machines, one JSON file in the app data dir.
 
+use crate::idle_policy::{PlanTierOverride, StayAwakeEntry};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,7 @@ pub struct Settings {
     pub launch_at_login: bool,
     pub billing: BillingSettings,
     pub launchers: LauncherSettings,
+    pub plan_tier: PlanTierOverride,
 }
 
 /// A credential kept out of debug output.
@@ -171,11 +173,14 @@ pub struct State {
     pub retired_ports: BTreeSet<u16>,
     /// By VM id.
     pub pending_deletes: BTreeMap<String, PendingDelete>,
+    /// By VM id.
+    pub stay_awake: BTreeMap<String, StayAwakeEntry>,
 }
 
 impl State {
     /// Forgets the machine and retires its port.
     pub fn forget_machine(&mut self, vm_id: &str) {
+        self.stay_awake.remove(vm_id);
         if let Some(record) = self.machines.remove(vm_id) {
             self.retired_ports.insert(record.local_port);
         }

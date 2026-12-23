@@ -99,7 +99,7 @@ fn build_tray(handle: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|handle, event| match event.id.as_ref() {
             "open" => show_popover(handle, None),
-            "quit" => handle.exit(0),
+            "quit" => restore_and_quit(handle),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -129,6 +129,17 @@ fn build_tray(handle: &AppHandle) -> tauri::Result<()> {
         });
     }
     Ok(())
+}
+
+/// Puts back what Stay Awake changed before the process ends.
+fn restore_and_quit(handle: &AppHandle) {
+    let handle = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(app) = handle.try_state::<Arc<App>>() {
+            app.restore_all_work_stay_awake().await;
+        }
+        handle.exit(0);
+    });
 }
 
 /// The clicked tray icon, and the cursor that says which screen it is on: each has its own menu

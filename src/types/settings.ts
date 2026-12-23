@@ -1,3 +1,4 @@
+import type { PlanTierOverride } from "./idle-policy";
 import type { PreferredTerminal } from "./launchers";
 
 export type Currency = "USD" | "MYR";
@@ -21,4 +22,5 @@ export interface Settings {
   launchAtLogin: boolean;
   billing: BillingSettings;
   launchers: LauncherSettings;
+  planTier: PlanTierOverride;
 }

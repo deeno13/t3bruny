@@ -875,3 +875,19 @@ dialog::backdrop {
   width: auto;
   min-width: 120px;
 }
+
+.setting-row select[aria-label="Plan tier"],
+.setting-row select[aria-label="Native Idle Pause"] {
+  width: 132px;
+}
+
+.plan-badge {
+  color: var(--muted);
+}
+
+.stay-awake {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}

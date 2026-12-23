@@ -1,9 +1,10 @@
 import { BILLING_URL } from "../format";
-import type { ActivityItem, Catalog, Machine, PortLink, Settings } from "../types";
+import type { ActivityItem, Catalog, Machine, PortLink, Settings, StayAwake } from "../types";
 import type { Bridge, Topics } from "./bridge";
 
 export const DEFAULT_SETTINGS: Settings = {
   launchAtLogin: false,
+  planTier: "auto",
   billing: {
     hourlyRatesUsd: {
       "tiny-2g": 0.018,
@@ -100,6 +101,13 @@ const TOPICS: Topics = {
   },
   telemetry: null,
   provisioning: { desktopVersion: "0.1.17", machines: [] },
+  idlePolicy: {
+    planOverride: "auto",
+    detectedPlan: null,
+    effectivePlan: "trial",
+    idlePauseMinutes: {},
+    stayAwake: {},
+  },
 };
 
 export interface MockBridge extends Bridge {
@@ -123,6 +131,7 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
   const change = (id: string, to: Partial<Machine>) =>
     setMachines(topics.fleet.machines.map((m) => (m.id === id ? { ...m, ...to } : m)));
   const named = (id: string) => topics.fleet.machines.find((m) => m.id === id)?.name ?? id;
+  const setIdlePolicy = (to: Partial<Topics["idlePolicy"]>) => send("idlePolicy", { ...topics.idlePolicy, ...to });
   const pause = (id: string) => change(id, { powerState: "paused", status: "stopped" });
   return {
     send,
@@ -138,6 +147,9 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
     refreshFleet: async () => {},
     updateSettings: async (settings) => {
       send("settings", settings);
+      const { planTier } = settings;
+      const effectivePlan = planTier === "auto" ? (topics.idlePolicy.detectedPlan ?? "trial") : planTier;
+      setIdlePolicy({ planOverride: planTier, effectivePlan });
       const { currency, usdToMyr, showQuotaGauge, maxVms, maxRunningRamGb } = settings.billing;
       const factor = currency === "MYR" ? usdToMyr : 1;
       send("billing", {
@@ -274,6 +286,20 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
       change(vmId, { powerState: "running", status: "running" });
     },
     watchVmMetrics: async (vmId) => (vmId && topics.telemetry?.vmId === vmId ? topics.telemetry : null),
+    setNativeIdlePause: async (vmId, minutes) =>
+      setIdlePolicy({ idlePauseMinutes: { ...topics.idlePolicy.idlePauseMinutes, [vmId]: minutes } }),
+    startStayAwake: async (vmId, minutes) => {
+      const mode: StayAwake["mode"] =
+        topics.idlePolicy.effectivePlan === "workAndCompany"
+          ? { kind: "workOverride", previousIdlePauseMinutes: topics.idlePolicy.idlePauseMinutes[vmId] ?? null }
+          : { kind: "trialSuppress" };
+      const until = new Date(Date.now() + minutes * 60_000).toISOString();
+      setIdlePolicy({ stayAwake: { ...topics.idlePolicy.stayAwake, [vmId]: { vmId, until, mode } } });
+    },
+    cancelStayAwake: async (vmId) => {
+      const { [vmId]: _, ...stayAwake } = topics.idlePolicy.stayAwake;
+      setIdlePolicy({ stayAwake });
+    },
     getActivity: async (vmId, limit = 30) =>
       DEFAULT_ACTIVITY.filter((item) => !vmId || item.targetId === vmId).slice(0, limit),
   };
