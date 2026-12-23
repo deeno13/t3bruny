@@ -106,6 +106,19 @@ impl ProxyMachine {
         self.recordings.with(|r| r.capture.as_ref().map(manifest))
     }
 
+    /// The chat last active when the machine was captured, leaving out those of subagents.
+    pub fn latest_thread(&self) -> Option<String> {
+        self.recordings.with(|recorded| {
+            let threads = recorded.capture.as_ref()?.shell["threads"].as_array()?;
+            threads
+                .iter()
+                .filter(|thread| thread["lineage"]["relationshipToParent"] != "subagent")
+                .filter_map(|thread| Some((thread["updatedAt"].as_str()?, thread["id"].as_str()?)))
+                .max()
+                .map(|(_, id)| id.to_owned())
+        })
+    }
+
     pub fn power_state(&self) -> Option<PowerState> {
         self.context.runtime.power_state(&self.vm_id)
     }
@@ -327,7 +340,7 @@ impl ProxyMachine {
 
     /// Asks the T3 server who it is and what the proxy's token may do there, and keeps the
     /// answers for while it cannot be asked. Never wakes the machine.
-    pub(super) async fn refresh_identity(&self) -> Result<()> {
+    pub(crate) async fn refresh_identity(&self) -> Result<()> {
         let server = match self.server(false).await {
             Ok(server) => server,
             Err(Unreachable::Asleep) => return Ok(()),

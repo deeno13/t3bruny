@@ -25,19 +25,27 @@ use t3bruny_lib::proxy::{ProxyContext, ProxyMachine, ProxyManager, ProxyPhase, s
 use t3bruny_lib::store::{MachineRecord, Store};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
-const VM: &str = "vm-1";
+pub const VM: &str = "vm-1";
 const TOKEN: &str = "client-token";
 const ASSET: &str = "/api/assets/tok/a.png";
 /// Long enough for the proxy to have looked at the machine again.
-const A_LOOK: Duration = Duration::from_millis(1300);
+pub const A_LOOK: Duration = Duration::from_millis(1300);
 
 /// The machine, for the proxy as its transport, the rest of the app and its T3 server.
 #[derive(Default)]
-struct Machine {
+pub struct Machine {
     port: AtomicUsize,
     power: Mutex<Option<PowerState>>,
     tunnel_open: AtomicBool,
-    wake_fails: AtomicBool,
+    pub wake_fails: AtomicBool,
+    /// Its tunnel breaks.
+    pub unreachable: AtomicBool,
+    /// Its T3 server answers no Capture.
+    pub captures_fail: AtomicBool,
+    /// It takes no token that was issued to a linked server.
+    pub unlinked: AtomicBool,
+    /// Ends the tool call `wait`.
+    pub waited: tokio::sync::Notify,
     wakes: AtomicUsize,
     /// What reached the machine, and its tunnel opening and closing.
     log: Mutex<Vec<String>>,
@@ -61,11 +69,11 @@ impl Machine {
         machine
     }
 
-    fn set_power(&self, power: PowerState) {
+    pub fn set_power(&self, power: PowerState) {
         *self.power.lock().unwrap() = Some(power);
     }
 
-    fn set_row(&self, mut row: Value) {
+    pub fn set_row(&self, mut row: Value) {
         row["id"] = json!("t1");
         row["updatedAt"] = json!("1970-01-01T00:00:00.000Z");
         *self.row.lock().unwrap() = row;
@@ -75,15 +83,15 @@ impl Machine {
         self.log.lock().unwrap().push(what.into());
     }
 
-    fn log(&self) -> Vec<String> {
+    pub fn log(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
     }
 
-    fn count(&self, what: &str) -> usize {
+    pub fn count(&self, what: &str) -> usize {
         self.log().iter().filter(|line| *line == what).count()
     }
 
-    fn wakes(&self) -> usize {
+    pub fn wakes(&self) -> usize {
         self.wakes.load(Ordering::SeqCst)
     }
 }
@@ -103,20 +111,58 @@ fn chat(thread: &str) -> Value {
 }
 
 async fn plain(State(m): State<Arc<Machine>>, req: Request) -> Response {
-    m.note(format!("{} {}", req.method(), req.uri().path()));
-    match req.uri().path() {
+    let path = req.uri().path().to_owned();
+    m.note(format!("{} {path}", req.method()));
+    match path.as_str() {
         "/.well-known/t3/environment" => {
             Json(json!({"environmentId": "env-1", "serverVersion": "0.0.42"})).into_response()
         }
         "/api/auth/session" => {
             Json(json!({"authenticated": true, "scopes": ["orchestration:read"]})).into_response()
         }
+        "/api/orchestration/shell" if m.captures_fail.load(Ordering::SeqCst) => {
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
         "/api/orchestration/shell" => Json(shell(&m.row.lock().unwrap())).into_response(),
         "/api/orchestration/threads/t1/bounded" => Json(chat("t1")).into_response(),
         "/api/orchestration/threads/t2/bounded" => Json(chat("t2")).into_response(),
+        "/oauth/mcp/token" => {
+            Json(json!({"access_token": "link-token", "token_type": "Bearer", "expires_in": 3600}))
+                .into_response()
+        }
+        "/mcp" => mcp(m, req).await,
         ASSET => ([("content-type", "image/png")], "pixels").into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// Its tools, for the server linked to it, in a session opened here.
+async fn mcp(m: Arc<Machine>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let header = |name| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    let linked = header("authorization") == Some("Bearer link-token");
+    if !linked || m.unlinked.load(Ordering::SeqCst) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let in_session = header("mcp-session-id") == Some("opened-by-t3");
+    let host = header("host").unwrap().to_owned();
+    let body = axum::body::to_bytes(body, usize::MAX).await;
+    let call: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+    if call["method"] == "initialize" {
+        return ([("mcp-session-id", "opened-by-t3")], "{}").into_response();
+    }
+    if !in_session {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if call["params"]["name"] == "wait" {
+        let answer = futures_util::stream::once(async move {
+            m.waited.notified().await;
+            Ok::<_, std::io::Error>("waited")
+        });
+        return axum::body::Body::from_stream(answer).into_response();
+    }
+    let renewed = [("t3-link-expires-at", "1970-01-31T00:00:00.000Z")];
+    (renewed, Json(json!({"host": host}))).into_response()
 }
 
 async fn rpc(State(m): State<Arc<Machine>>, upgrade: WebSocketUpgrade) -> Response {
@@ -146,6 +192,10 @@ async fn answer_rpc(m: Arc<Machine>, mut socket: WebSocket) {
                 let snapshot = shell(&m.row.lock().unwrap());
                 chunk(json!([{"kind": "snapshot", "snapshot": snapshot}, {"kind": "synchronized"}]))
             }
+            "scheduledTasks.subscribe" => {
+                m.note(tag);
+                chunk(json!([{"tasks": []}]))
+            }
             "assets.createUrl" => exit(json!({"relativeUrl": ASSET})),
             "orchestration.dispatchCommand" => {
                 m.note(format!("dispatch {}", msg["payload"]["commandId"]));
@@ -168,6 +218,9 @@ impl Transport for Machine {
     async fn ensure_tunnel(&self, vm_id: &str) -> Result<TunnelEndpoint, TransportError> {
         if *self.power.lock().unwrap() != Some(PowerState::Running) {
             return Err(TransportError::NotRunning);
+        }
+        if self.unreachable.load(Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("the tunnel broke").into());
         }
         if !self.tunnel_open.swap(true, Ordering::SeqCst) {
             self.note("open tunnel");
@@ -238,12 +291,13 @@ fn context(
     }
 }
 
-struct Proxy {
-    vm: Arc<Machine>,
-    clock: Arc<FakeClock>,
-    machine: Arc<ProxyMachine>,
-    port: u16,
-    http: reqwest::Client,
+pub struct Proxy {
+    pub vm: Arc<Machine>,
+    pub clock: Arc<FakeClock>,
+    pub machine: Arc<ProxyMachine>,
+    pub store: Arc<Store>,
+    pub port: u16,
+    pub http: reqwest::Client,
     _root: tempfile::TempDir,
 }
 
@@ -253,13 +307,14 @@ impl Proxy {
         let root = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(root.path().join("state.json")).unwrap());
         let clock = FakeClock::new(DateTime::UNIX_EPOCH);
-        let context = context(&vm, store, clock.clone(), root.path());
+        let context = context(&vm, store.clone(), clock.clone(), root.path());
         let machine = ProxyMachine::new(VM, context).unwrap();
         let (port, _) = serve(machine.clone(), 0).await.unwrap();
         Self {
             vm,
             clock,
             machine,
+            store,
             port,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             _root: root,
@@ -267,7 +322,7 @@ impl Proxy {
     }
 
     /// With a client that saw the machine live, and its first Capture made.
-    async fn live() -> (Self, Client) {
+    pub async fn live() -> (Self, Client) {
         let proxy = Self::start().await;
         let mut client = proxy.connect().await;
         client.request(1, "subscribeServerConfig", json!({})).await;
@@ -286,20 +341,30 @@ impl Proxy {
         client.request(3, "assets.createUrl", json!({})).await;
         assert_eq!(client.next().await["exit"]["value"]["relativeUrl"], ASSET);
         assert_eq!(proxy.text(ASSET).await, "pixels");
-        proxy.clock.advance(Duration::from_secs(180));
-        until("the teardown", || proxy.vm.count("close tunnel") == 1).await;
+        proxy.leave_alone().await;
         (proxy, client)
+    }
+
+    /// Until its tunnel closes.
+    pub async fn leave_alone(&self) {
+        self.clock.advance(Duration::from_secs(180));
+        until("the teardown", || self.vm.count("close tunnel") == 1).await;
     }
 
     /// As `torn_down`, then Paused.
     async fn paused() -> (Self, Client) {
         let (proxy, client) = Self::torn_down().await;
-        proxy.vm.set_power(PowerState::Paused);
+        proxy.pause().await;
+        (proxy, client)
+    }
+
+    /// Bruny pauses it.
+    pub async fn pause(&self) {
+        self.vm.set_power(PowerState::Paused);
         until("the pause", || {
-            proxy.machine.phase() == ProxyPhase::CachedWhilePaused
+            self.machine.phase() == ProxyPhase::CachedWhilePaused
         })
         .await;
-        (proxy, client)
     }
 
     async fn send(&self, method: &str, target: &str) -> reqwest::Response {
@@ -314,7 +379,7 @@ impl Proxy {
         answer.text().await.unwrap()
     }
 
-    async fn json(&self, target: &str) -> Value {
+    pub async fn json(&self, target: &str) -> Value {
         serde_json::from_str(&self.text(target).await).unwrap()
     }
 
@@ -331,7 +396,7 @@ impl Proxy {
         opened.map(|(socket, _)| socket)
     }
 
-    async fn connect(&self) -> Client {
+    pub async fn connect(&self) -> Client {
         let ticket = self.ticket("rpc").await;
         let target = format!("/ws?wsTicket={ticket}&orchestrationProtocol=2");
         Client(self.open(&target).await.unwrap())
@@ -339,14 +404,14 @@ impl Proxy {
 }
 
 /// T3 Code's end of the RPC socket.
-struct Client(Upstream);
+pub struct Client(Upstream);
 
 impl Client {
     async fn send(&mut self, msg: Value) {
         self.0.send(Message::text(msg.to_string())).await.unwrap();
     }
 
-    async fn request(&mut self, id: u64, tag: &str, payload: Value) {
+    pub async fn request(&mut self, id: u64, tag: &str, payload: Value) {
         self.send(json!({"_tag": "Request", "id": id, "tag": tag, "payload": payload}))
             .await;
     }
@@ -367,17 +432,17 @@ impl Client {
         }
     }
 
-    async fn next(&mut self) -> Value {
+    pub async fn next(&mut self) -> Value {
         serde_json::from_str(self.frame().await.to_text().unwrap()).unwrap()
     }
 
     /// Checks that the socket is open and nothing else was answered: the pong comes next.
-    async fn assert_silent(&mut self) {
+    pub async fn assert_silent(&mut self) {
         self.send(json!({"_tag": "Ping"})).await;
         assert_eq!(self.next().await, json!({"_tag": "Pong"}));
     }
 
-    async fn assert_closes_to_reconnect(&mut self) {
+    pub async fn assert_closes_to_reconnect(&mut self) {
         match self.frame().await {
             Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 1012),
             other => panic!("not a close: {other}"),

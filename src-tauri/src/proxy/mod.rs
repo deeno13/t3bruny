@@ -10,12 +10,14 @@ pub mod auth;
 pub mod cache;
 pub mod capture;
 pub mod classify;
+mod link;
 pub mod machine;
 pub mod manager;
 pub mod media;
 pub mod phase;
 pub mod queue;
 pub mod session;
+pub mod staleness;
 pub mod threads;
 pub mod turns;
 pub mod upstream;
@@ -106,9 +108,10 @@ fn router(machine: Arc<ProxyMachine>) -> Router {
             "/api/orchestration/threads/{thread}/bounded",
             get(thread_snapshot),
         )
-        .route("/mcp", any(mcp))
-        .route("/mcp/{*path}", any(mcp))
-        .route("/oauth/mcp/{*path}", any(mcp))
+        .route("/mcp", any(link::mcp))
+        .route("/mcp/{*path}", any(link::mcp))
+        .route("/oauth/mcp/token", post(link::token))
+        .route("/oauth/mcp/{*path}", any(link::step))
         .fallback(fallback)
         .layer(middleware::from_fn(cors))
         .layer(middleware::from_fn(local_host_only))
@@ -345,7 +348,8 @@ struct Relay {
 enum Credential {
     /// The proxy's token, for a caller with a token of this proxy, which never goes on.
     Proxy,
-    /// The caller's own, which the machine's server issued.
+    /// The caller's own, which the machine's server issued for the address it was called at, so
+    /// that is kept too.
     Caller,
     /// None: the URL has it.
     Url,
@@ -411,22 +415,6 @@ async fn thread_snapshot(
         target: target(&parts.uri),
         credential: Credential::Proxy,
         wake: true,
-    };
-    relay(&m, parts, body, route).await
-}
-
-/// T3's MCP server and its sign-in, which check the caller's own credentials. Agents elsewhere call
-/// it, not the person at this computer, so it does not wake the machine: 503 until it is live, as a
-/// refusal would have them drop the connection for good.
-async fn mcp(State(m): M, req: Request) -> Response {
-    let (parts, body) = req.into_parts();
-    if m.is_client(&parts.headers) {
-        return forward(m, parts, body).await;
-    }
-    let route = Relay {
-        target: target(&parts.uri),
-        credential: Credential::Caller,
-        wake: false,
     };
     relay(&m, parts, body, route).await
 }
@@ -521,6 +509,11 @@ async fn relay(m: &Arc<ProxyMachine>, parts: Parts, body: Body, route: Relay) ->
             }
             _ => {}
         }
+        if route.credential == Credential::Caller
+            && let Some(host) = parts.headers.get(header::HOST)
+        {
+            request = request.header(header::HOST, host);
+        }
         // Its URL may hold a token.
         Ok(request.send().await.map_err(reqwest::Error::without_url)?)
     };
@@ -532,8 +525,11 @@ async fn relay(m: &Arc<ProxyMachine>, parts: Parts, body: Body, route: Relay) ->
         Ok(server) => server,
         Err(e) => return e.into_response(),
     };
-    let acts = route.credential == Credential::Proxy && !is_read(&parts.method);
-    let _action = acts.then(|| m.begin_action());
+    let acts = match route.credential {
+        Credential::Proxy => !is_read(&parts.method),
+        _ => route.wake,
+    };
+    let action = acts.then(|| m.begin_action());
     let mut answer = send(server).await;
     // The tunnel has just closed: nothing reached the machine, so once more through a new one.
     if answer.as_ref().is_err_and(unsent) {
@@ -545,7 +541,10 @@ async fn relay(m: &Arc<ProxyMachine>, parts: Parts, body: Body, route: Relay) ->
     match answer {
         Ok(answer) => {
             let head = answer_head(answer.status(), answer.headers());
+            // A linked server's tool call can go on for minutes after the head of its answer.
+            let action = action.filter(|_| route.credential == Credential::Caller);
             let body = answer.bytes_stream().take_until(m.stopped());
+            let body = body.inspect(move |_| _ = &action);
             head.body(Body::from_stream(body))
                 .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
         }

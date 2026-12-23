@@ -256,8 +256,17 @@ impl App {
     }
 
     pub fn fleet(&self) -> FleetView {
-        let fleet = self.fleet.lock().unwrap();
-        self.store.read(|state| fleet.view(state))
+        let mut view = {
+            let fleet = self.fleet.lock().unwrap();
+            self.store.read(|state| fleet.view(state))
+        };
+        for machine in &mut view.machines {
+            if let Some(proxy) = self.proxies.machine(&machine.id) {
+                machine.cache_stale = proxy.shows_stale();
+                machine.latest_thread = proxy.latest_thread();
+            }
+        }
+        view
     }
 
     /// Changes what is known of one machine until the next refresh, and tells the UI.
@@ -315,10 +324,14 @@ impl App {
 
     async fn refresh_events(&self) -> Option<Duration> {
         let client = self.client().await?;
-        if let Some(error) = self.events.poll(&client).await.err() {
+        let since = self.proxies.oldest_capture();
+        if let Some(error) = self.events.poll(&client, since).await.err() {
             tracing::warn!("could not refresh events: {error}");
             self.reject_key(&client, &error).await;
             return error.retry_after();
+        }
+        if self.proxies.check_events(&self.events.recent()) {
+            self.emit("fleet", &self.fleet());
         }
         self.emit("billing", &self.billing_summary());
         None

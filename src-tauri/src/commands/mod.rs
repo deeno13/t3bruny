@@ -14,6 +14,7 @@ mod settings;
 mod setup;
 mod snapshots;
 mod sync;
+mod t3;
 mod telemetry;
 mod worker_pool;
 
@@ -58,6 +59,9 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         projects::add_project,
         sync::push_folder,
         sync::pull_folder,
+        t3::open_in_t3_code,
+        t3::wake_and_refresh,
+        t3::dismiss_t3_removal,
         launchers::detect_launchers,
         launchers::launch_bruny_desktop,
         launchers::launch_terminal,

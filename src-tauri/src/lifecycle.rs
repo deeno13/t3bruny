@@ -221,6 +221,12 @@ impl App {
         }
         let requested_at = self.clock.now();
         self.store.update(|state| {
+            // T3 Code can't be told to drop its entry, so the user is.
+            if let Some(record) = state.machines.get(vm_id)
+                && !record.proxy.client_tokens.is_empty()
+            {
+                state.t3_removals.insert(record.name.clone());
+            }
             state.forget_machine(vm_id);
             state
                 .pending_deletes

@@ -358,6 +358,29 @@ async fn enabling_t3_code_leaves_the_machine_as_bruny_has_it() {
 }
 
 #[tokio::test]
+async fn t3_code_can_reach_the_machine_as_soon_as_it_is_set_up() {
+    let desktop = Desktop::new().await;
+    desktop.plain("vm-1", "calm-otter");
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let store = &desktop.app.store;
+    store.add_machine("vm-1", "calm-otter").unwrap();
+    let set_port = |state: &mut t3bruny_lib::store::State| {
+        state.machines.get_mut("vm-1").unwrap().local_port = port;
+        Ok(())
+    };
+    store.update(set_port).unwrap();
+
+    desktop.app.enable_t3_code("vm-1", false).await.unwrap();
+
+    assert!(desktop.app.proxies.machine("vm-1").is_some());
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn without_the_desktop_app_the_latest_release_is_installed() {
     let desktop = Desktop::new().await;
     desktop.plain("vm-1", "calm-otter");

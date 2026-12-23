@@ -2,6 +2,7 @@
 //! read from here, so Bruny is asked once.
 
 use crate::bruny::{BrunyApiError, BrunyEvent, BrunyRestClient};
+use chrono::{DateTime, Utc};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
@@ -35,8 +36,13 @@ impl EventsHub {
         (recent.iter().cloned().collect(), self.new.subscribe())
     }
 
-    /// Fetches what happened since the last poll. The first one takes just the latest page.
-    pub async fn poll(&self, client: &BrunyRestClient) -> Result<(), BrunyApiError> {
+    /// Fetches what happened since the last poll. The first one goes back to `since`, or takes just
+    /// the latest page.
+    pub async fn poll(
+        &self,
+        client: &BrunyRestClient,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<(), BrunyApiError> {
         let known =
             |event: &BrunyEvent| self.recent.lock().unwrap().iter().any(|e| e.id == event.id);
         let first = self.recent.lock().unwrap().is_empty();
@@ -45,12 +51,14 @@ impl EventsHub {
         loop {
             let page = client.events(cursor.as_deref()).await?;
             let total = page.items.len();
+            let oldest = page.items.last().map(|event| event.created_at);
+            let far_enough = first && since.is_none_or(|since| oldest.is_none_or(|at| at < since));
             let unseen = page.items.into_iter().filter(|e| !known(e)).map(Arc::new);
             let before = found.len();
             found.extend(unseen);
             let caught_up = found.len() - before < total;
             cursor = page.next_cursor;
-            if first || caught_up || cursor.is_none() || found.len() >= KEEP {
+            if far_enough || caught_up || cursor.is_none() || found.len() >= KEEP {
                 break;
             }
         }

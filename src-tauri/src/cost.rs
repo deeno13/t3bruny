@@ -225,12 +225,12 @@ pub fn plan_ram_gb(plan: &str) -> u32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Transition {
+pub(crate) enum Transition {
     Start,
     Stop,
 }
 
-fn classify_transition(action: &str) -> Option<Transition> {
+pub(crate) fn classify_transition(action: &str) -> Option<Transition> {
     match action {
         "vm.create"
         | "vm.create.succeeded"

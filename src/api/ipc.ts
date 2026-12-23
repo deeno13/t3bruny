@@ -48,6 +48,9 @@ export const ipc: Bridge = {
   getCatalog: () => invoke("get_catalog"),
   createMachine: (machine) => invoke("create_machine", { machine }),
   enableT3Code: (vmId, switchVersion) => invoke("enable_t3_code", { vmId, switchVersion }),
+  openInT3Code: (vmId, threadId) => invoke("open_in_t3_code", { vmId, threadId }),
+  wakeAndRefresh: (vmId) => invoke("wake_and_refresh", { vmId }),
+  dismissT3Removal: (name) => invoke("dismiss_t3_removal", { name }),
   inspectLocalProject: (localPath) => invoke("inspect_local_project", { localPath }),
   addProject: (vmId, localPath, includeEnvFiles) =>
     invoke("add_project", { vmId, localPath, includeEnvFiles }),

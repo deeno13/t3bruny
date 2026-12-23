@@ -204,6 +204,10 @@ impl App {
 
         self.at_step(vm_id, Step::Finishing);
         self.ensure_unique_t3_identity(&vm, false).await?;
+        if let Err(e) = self.proxies.start(vm_id).await {
+            // T3 Code is set up all the same; opening it tries again and says why.
+            tracing::error!("could not start the proxy of {}: {e:#}", vm.name);
+        }
         self.emit("fleet", &self.fleet());
         Ok(())
     }
@@ -245,6 +249,7 @@ impl App {
             if before.environment_id.as_ref() != Some(&server.environment_id) {
                 record.proxy.descriptor = None;
                 record.proxy.auth_session = None;
+                record.proxy.link_tokens.clear();
             }
             record.environment_id = Some(server.environment_id.clone());
             record.t3_server_version = Some(server.server_version.clone());

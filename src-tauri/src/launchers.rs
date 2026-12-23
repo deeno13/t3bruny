@@ -315,7 +315,7 @@ impl LauncherHost {
             .unwrap_or_else(|| LauncherProbe::for_host(extra_dirs))
     }
 
-    fn runner(&self) -> Arc<dyn LauncherRunner> {
+    pub(crate) fn runner(&self) -> Arc<dyn LauncherRunner> {
         self.runner
             .get()
             .cloned()

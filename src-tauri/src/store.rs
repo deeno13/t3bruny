@@ -159,6 +159,9 @@ pub struct MachineRecord {
     /// The cached T3 state may be behind the machine's (ADR-0006).
     #[serde(default)]
     pub cache_stale: bool,
+    /// T3 Connect is on: others may use the machine past this app.
+    #[serde(default)]
+    pub connect_enabled: bool,
     /// The last pause this app asked for, to tell its `pause` event from anyone else's.
     #[serde(default)]
     pub pause_op_id: Option<String>,
@@ -184,10 +187,19 @@ pub struct ProxyRecord {
     pub upstream_token: Option<String>,
     /// Tokens the proxy issued to T3 Code.
     pub client_tokens: Vec<String>,
+    /// Tokens the machine's server issued through the proxy to T3 servers linked to it.
+    pub link_tokens: Vec<LinkToken>,
     /// The T3 server's `ExecutionEnvironmentDescriptor`, as last seen.
     pub descriptor: Option<Value>,
     /// The T3 server's `AuthSessionState` for `upstream_token`, as last seen.
     pub auth_session: Option<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkToken {
+    pub token: Secret,
+    pub expires_at: DateTime<Utc>,
 }
 
 /// Without the tokens.
@@ -232,6 +244,8 @@ pub struct State {
     pub retired_ports: BTreeSet<u16>,
     /// By VM id.
     pub pending_deletes: BTreeMap<String, PendingDelete>,
+    /// Names of deleted machines T3 Code was paired with, until the user has seen to its entry.
+    pub t3_removals: BTreeSet<String>,
     /// By VM id.
     pub stay_awake: BTreeMap<String, StayAwakeEntry>,
     /// The `owner` of this install's Leases, made once. Kept out of `settings`, which the UI
@@ -309,6 +323,7 @@ impl Store {
                 name: name.to_owned(),
                 local_port,
                 cache_stale: false,
+                connect_enabled: false,
                 pause_op_id: None,
                 paused_at: None,
                 proxy: ProxyRecord::default(),

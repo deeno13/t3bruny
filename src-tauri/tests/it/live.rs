@@ -1,18 +1,24 @@
 //! Checks against the real Bruny account of whoever runs them.
 //! `cargo test --test it live -- --ignored`
 //!
-//! They wake nothing, except for the tunnel test: it wakes the Paused machine that
-//! `T3BRUNY_LIVE_VM` names, and pauses it again. Lease that machine first if it is in a pool.
+//! They wake nothing, except for the tunnel test and the T3 test: these wake the Paused machine that
+//! `T3BRUNY_LIVE_VM` names, and pause it again. Lease that machine first if it is in a pool. The T3
+//! test leaves T3 Code set up there with one more chat, and needs an agent signed in on it.
 
 use async_trait::async_trait;
 use futures_util::FutureExt;
+use serde_json::{Value, json};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use t3bruny_lib::app::App;
 use t3bruny_lib::bruny::{AuthEnv, BrunyCli, BrunyRestClient, PowerState, Vm, auth};
-use t3bruny_lib::contracts::{Transport, TransportError};
+use t3bruny_lib::clock::SystemClock;
+use t3bruny_lib::contracts::{NoPoolLeaseGuard, Transport, TransportError};
+use t3bruny_lib::lifecycle::PauseOptions;
 use t3bruny_lib::paths::AppPaths;
 use t3bruny_lib::process::{self, ProcessError};
+use t3bruny_lib::proxy::ProxyPhase;
 use t3bruny_lib::transport::{BrunyAccess, PrivateSshTunnel, SshIdentity};
 
 /// The account of whoever runs the test.
@@ -194,4 +200,114 @@ async fn use_tunnel(account: &Account, vm: &Vm, tunnel: &PrivateSshTunnel) {
     let refused = tunnel.ensure_tunnel(&vm.id).await.unwrap_err();
     println!("with another host key pinned: {refused}");
     assert!(refused.to_string().contains("not the one pinned"));
+}
+
+#[tokio::test]
+#[ignore = "live Bruny test; runs an agent on the machine named by T3BRUNY_LIVE_VM"]
+async fn a_real_machine_is_browsed_while_paused_and_refreshed_once_awake() {
+    let name = std::env::var("T3BRUNY_LIVE_VM").expect("T3BRUNY_LIVE_VM names a Paused machine");
+    let model = std::env::var("T3BRUNY_LIVE_MODEL").expect("T3BRUNY_LIVE_MODEL is agent/model");
+    let account = Account::signed_in().await;
+    let vms = account.0.list_vms().await.unwrap();
+    let vm = vms.into_iter().find(|vm| vm.name == name).unwrap();
+    assert_eq!(vm.power_state(), PowerState::Paused, "{name} is in use");
+    let root = tempfile::tempdir().unwrap();
+    let credentials = account.0.credentials();
+    let env = AuthEnv {
+        api_key: Some(credentials.api_key.clone()),
+        url: Some(credentials.base_url.clone()),
+        ..AuthEnv::from_process()
+    };
+    let app = App::new(
+        AppPaths::under(root.path()),
+        env,
+        Arc::new(SystemClock),
+        Arc::new(NoPoolLeaseGuard),
+        Box::new(|_, _| {}),
+    )
+    .unwrap();
+    app.store.add_machine(&vm.id, &vm.name).unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let prepare = |state: &mut t3bruny_lib::store::State| {
+        state.settings.idle_teardown_minutes = 1;
+        let record = state.machines.get_mut(&vm.id).unwrap();
+        record.local_port = port;
+        record.proxy.client_tokens = vec!["live-test".into()];
+        Ok(())
+    };
+    app.store.update(prepare).unwrap();
+    let running = tokio::spawn(app.clone().run());
+
+    // Whatever fails while it is awake, it is paused.
+    let used = AssertUnwindSafe(use_t3(&app, &account, &vm, &model, port))
+        .catch_unwind()
+        .await;
+    running.abort();
+    app.transport.close_all();
+    let paused = account.run("pause", &[&name]).await;
+    let state = account.state(&vm).await;
+    println!("paused again: {state:?}");
+    used.unwrap();
+    paused.unwrap();
+    assert_eq!(state, ("stopped".into(), "stopped".into()));
+}
+
+async fn wait_for(what: &str, limit: Duration, condition: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !condition() {
+        assert!(started.elapsed() < limit, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    println!("{what} after {:?}", started.elapsed());
+}
+
+async fn use_t3(app: &Arc<App>, account: &Account, vm: &Vm, model: &str, port: u16) {
+    app.wake_machine(&vm.id).await.unwrap();
+    app.enable_t3_code(&vm.id, false).await.unwrap();
+    let machine = app.proxies.start(&vm.id).await.unwrap();
+    let server = machine.server(false).await.unwrap();
+    let project = server.call("projects.ensureScratch", json!({})).await;
+    let (agent, model) = model.split_once('/').unwrap();
+    let launch = json!({
+        "commandId": uuid::Uuid::new_v4().to_string(),
+        "projectId": project.unwrap()["projectId"],
+        "title": "t3bruny live test",
+        "modelSelection": {"instanceId": agent, "model": model},
+        "runtimeMode": "approval-required",
+        "interactionMode": "default",
+        "workspaceStrategy": {"type": "root"},
+        "initialMessage": {"text": "Reply with the word otter.", "attachments": []},
+    });
+    let launched = server.call("orchestration.launchThread", launch).await;
+    println!("launched {:?}", launched.unwrap());
+    machine.refresh().await.unwrap();
+    let minutes = |minutes: u64| Duration::from_secs(60 * minutes);
+    wait_for("the turn ended", minutes(5), || !machine.has_active_turn()).await;
+    wait_for("the idle tunnel closed", minutes(4), || {
+        machine.phase() == ProxyPhase::CachedWhileRunning
+    })
+    .await;
+    assert!(!machine.shows_stale());
+
+    let options = PauseOptions::default();
+    app.pause_machine_pipeline(&vm.id, options).await.unwrap();
+    assert!(machine.shows_stale(), "paused without a Capture");
+    let thread = app.latest_thread(&vm.id).unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    for path in ["shell".to_owned(), format!("threads/{thread}/bounded")] {
+        let url = format!("http://127.0.0.1:{port}/api/orchestration/{path}");
+        let answer = http.get(url).bearer_auth("live-test").send().await.unwrap();
+        assert_eq!(answer.status(), 200, "{path}");
+        let shown: Value = answer.json().await.unwrap();
+        println!("{path}: {} bytes while Paused", shown.to_string().len());
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let state = account.state(vm).await;
+    assert_eq!(state, ("stopped".into(), "stopped".into()), "not woken");
+
+    app.wake_and_refresh(&vm.id).await.unwrap();
+    assert!(!machine.shows_stale());
+    assert_eq!(machine.phase(), ProxyPhase::LiveConnected);
 }

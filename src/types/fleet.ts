@@ -14,6 +14,12 @@ export interface Machine {
   /** T3-Managed Machines only: the port their proxy is served on. */
   localPort: number | null;
   t3ServerVersion: string | null;
+  /** Whether T3 Code was paired with it. */
+  paired: boolean;
+  /** What T3 Code shows of it is recorded, and may be behind. */
+  cacheStale: boolean;
+  /** Its most recent chat, as recorded. */
+  latestThread: string | null;
 }
 
 export interface Fleet {
@@ -24,4 +30,6 @@ export interface Fleet {
   error: string | null;
   /** Names of deleted machines Bruny still lists after 15 minutes. */
   cleanupWarnings?: string[];
+  /** Names of deleted machines that T3 Code still lists. */
+  t3Removals?: string[];
 }

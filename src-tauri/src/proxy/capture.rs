@@ -4,6 +4,7 @@
 
 use super::cache::{Capture, CaptureManifest, request_key};
 use super::machine::ProxyMachine;
+use super::phase::ProxyPhase;
 use super::threads;
 use super::turns;
 use super::upstream::Server;
@@ -39,6 +40,7 @@ pub(super) async fn supervise(m: Arc<ProxyMachine>) {
     let mut look = tokio::time::interval(LOOK);
     let mut captured_at = None;
     let mut retried_at = None;
+    let mut was_live = false;
     let is_due = |last: Option<DateTime<Utc>>, every: TimeDelta| {
         last.is_none_or(|last| m.clock().now() - last >= every)
     };
@@ -46,6 +48,11 @@ pub(super) async fn supervise(m: Arc<ProxyMachine>) {
         look.tick().await;
         m.observe_power().await;
         if !m.gate.is_live() {
+            let lost = m.phase() == ProxyPhase::CachedWhileRunning && !m.gate.is_resting();
+            if std::mem::take(&mut was_live) && lost {
+                // Its last Capture was not made to be the last.
+                m.set_stale(true);
+            }
             captured_at = None;
             m.note_pause();
             if m.is_known_asleep() || !m.queue.has_message() {
@@ -58,6 +65,7 @@ pub(super) async fn supervise(m: Arc<ProxyMachine>) {
             }
             continue;
         }
+        was_live = true;
         let transport = &m.context.transport;
         if transport.tunnel_endpoint(&m.vm_id).is_some() && is_due(captured_at, PASSIVE_CAPTURE) {
             captured_at = Some(m.clock().now());
@@ -109,7 +117,7 @@ impl ProxyMachine {
         }
     }
 
-    fn set_stale(&self, stale: bool) {
+    pub(super) fn set_stale(&self, stale: bool) {
         if self.record().is_none_or(|r| r.cache_stale == stale) {
             return;
         }
@@ -145,6 +153,13 @@ impl ProxyMachine {
         }
         let _rest = Rest(self);
         self.capture().await
+    }
+
+    /// Captures the machine anew for a person, waking it if need be.
+    pub async fn refresh(&self) -> Result<()> {
+        let reached = self.server(true).await;
+        reached.map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.capture().await.map(|_| ())
     }
 
     /// Records the machine's T3 state: the whole shell, and every chat worth keeping. A chat that

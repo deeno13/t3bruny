@@ -16,6 +16,8 @@ pub struct FleetView {
     pub error: Option<String>,
     /// Names of deleted machines Bruny still lists after 15 minutes.
     pub cleanup_warnings: Vec<String>,
+    /// Names of deleted machines that T3 Code still lists.
+    pub t3_removals: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -34,6 +36,12 @@ pub struct MachineView {
     /// T3-Managed Machines only: the port their proxy is served on.
     pub local_port: Option<u16>,
     pub t3_server_version: Option<String>,
+    /// Whether T3 Code was paired with it.
+    pub paired: bool,
+    /// What T3 Code shows of it is recorded, and may be behind.
+    pub cache_stale: bool,
+    /// Its most recent chat, as recorded.
+    pub latest_thread: Option<String>,
 }
 
 /// The fleet as Bruny last reported it.
@@ -60,6 +68,9 @@ impl Fleet {
                 created_at: vm.created_at,
                 local_port: record.map(|r| r.local_port),
                 t3_server_version: record.and_then(|r| r.t3_server_version.clone()),
+                paired: record.is_some_and(|r| !r.proxy.client_tokens.is_empty()),
+                cache_stale: false,
+                latest_thread: None,
             }
         };
         FleetView {
@@ -76,6 +87,7 @@ impl Fleet {
                 .filter(|delete| delete.warned_15m)
                 .map(|delete| delete.vm_name.clone())
                 .collect(),
+            t3_removals: state.t3_removals.iter().cloned().collect(),
             refreshed_at: self.refreshed_at,
             error: self.error.clone(),
         }

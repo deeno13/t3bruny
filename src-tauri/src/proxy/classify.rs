@@ -254,6 +254,15 @@ pub fn serves_last_seen(tag: &str, payload: &Value) -> bool {
         || tag == "review.getDiffPreview" && payload["metadataOnly"] == true
 }
 
+/// Reads that T3 Code writes back or acts on: files (`t3.json` among them), automations and
+/// branches. Answered from recordings that are behind, it would undo what was done since.
+pub fn informs_edits(tag: &str) -> bool {
+    matches!(
+        tag,
+        "projects.readFile" | "scheduledTasks.subscribe" | "vcs.listRefs"
+    )
+}
+
 /// Requests from a person at the keyboard: they keep the machine awake. An allow-list, so
 /// whatever the app sends on its own never does.
 pub fn is_user_action(tag: &str, payload: &Value) -> bool {

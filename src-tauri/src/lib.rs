@@ -23,6 +23,7 @@ pub mod reaper;
 pub mod snapshots;
 pub mod store;
 pub mod sync;
+pub mod t3desktop;
 pub mod telemetry;
 pub mod transport;
 mod tray;

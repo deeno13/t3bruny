@@ -2,8 +2,10 @@
 
 use super::machine::{ProxyContext, ProxyMachine};
 use super::serve;
-use anyhow::{Context, Result};
-use std::collections::HashMap;
+use crate::bruny::BrunyEvent;
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -15,6 +17,8 @@ pub struct ProxyManager {
     context: ProxyContext,
     /// By VM id.
     running: Mutex<HashMap<String, Running>>,
+    /// VM ids of the machines being restored, from `suspend` to `start`.
+    suspended: Mutex<HashSet<String>>,
     /// Held while a proxy starts or stops, so that happens once at a time.
     changing: tokio::sync::Mutex<()>,
 }
@@ -29,6 +33,7 @@ impl ProxyManager {
         Self {
             context,
             running: Mutex::default(),
+            suspended: Mutex::default(),
             changing: Default::default(),
         }
     }
@@ -45,9 +50,19 @@ impl ProxyManager {
         }
     }
 
+    /// `start` for when the user opens the machine, which has to wait for a restore.
+    pub async fn start_unless_suspended(&self, vm_id: &str) -> Result<Arc<ProxyMachine>> {
+        ensure!(
+            !self.suspended.lock().unwrap().contains(vm_id),
+            "It is being restored. Try again once that is done."
+        );
+        self.start(vm_id).await
+    }
+
     /// Starts the machine's proxy unless it runs already. Asks nothing of the machine.
     pub async fn start(&self, vm_id: &str) -> Result<Arc<ProxyMachine>> {
         let _changing = self.changing.lock().await;
+        self.suspended.lock().unwrap().remove(vm_id);
         if let Some(machine) = self.machine(vm_id) {
             return Ok(machine);
         }
@@ -87,6 +102,27 @@ impl ProxyManager {
         machine.capture_before_pause().await.map(|_| ())
     }
 
+    /// When the oldest Capture kept was made: what happened since then matters.
+    pub fn oldest_capture(&self) -> Option<DateTime<Utc>> {
+        let running = self.running.lock().unwrap();
+        let manifests = running.values().filter_map(|r| r.machine.manifest());
+        manifests.map(|manifest| manifest.captured_at).min()
+    }
+
+    /// Looks through Bruny's events, newest first, for use of the machines that their Captures
+    /// miss. Answers whether there was any that was not known of.
+    pub fn check_events(&self, events: &[Arc<BrunyEvent>]) -> bool {
+        let running = self.running.lock().unwrap();
+        let mut found = false;
+        for (vm_id, running) in running.iter() {
+            match running.machine.check_events(events) {
+                Ok(stale) => found |= stale,
+                Err(e) => tracing::error!("could not save the state of {vm_id}: {e:#}"),
+            }
+        }
+        found
+    }
+
     /// A link to pair T3 Code with the machine, good for one use within 15 minutes.
     pub fn pairing_url(&self, vm_id: &str) -> Result<String> {
         let machine = self.machine(vm_id).context("its proxy does not run")?;
@@ -110,6 +146,9 @@ impl ProxyManager {
     pub async fn suspend(&self, vm_id: &str) -> bool {
         let _changing = self.changing.lock().await;
         let ran = self.halt(vm_id).await.is_some();
+        if ran {
+            self.suspended.lock().unwrap().insert(vm_id.to_owned());
+        }
         self.context.transport.close_tunnel(vm_id).await;
         ran
     }
@@ -132,6 +171,10 @@ impl ProxyManager {
     /// Stops every proxy without waiting, for when the app quits.
     pub fn stop_all(&self) {
         for (vm_id, running) in self.running.lock().unwrap().drain() {
+            if running.machine.gate.is_live() {
+                // It goes on without anyone to capture it.
+                running.machine.set_stale(true);
+            }
             running.machine.stop();
             if let Err(e) = running.machine.recordings.save() {
                 tracing::warn!("could not save what was recorded of {vm_id}: {e:#}");

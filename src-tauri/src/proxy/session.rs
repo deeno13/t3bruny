@@ -342,6 +342,9 @@ impl Session {
             self.open_parked(id);
             return Some(None);
         }
+        if classify::informs_edits(tag) && self.m.may_be_stale() {
+            return None;
+        }
         let key = request_key(tag, payload);
         let now = self.m.clock().now();
         let recordings = &self.m.recordings;

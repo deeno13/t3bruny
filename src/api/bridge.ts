@@ -76,6 +76,10 @@ export interface Bridge {
   createMachine(machine: NewMachine): Promise<{ id: string; name: string }>;
   /** Only `switchVersion` replaces a T3 server with an older one. How it goes is in `provisioning`. */
   enableT3Code(vmId: string, switchVersion: boolean): Promise<void>;
+  /** Until they are paired, T3 Code asks to add the machine instead of showing `threadId`. */
+  openInT3Code(vmId: string, threadId: string | null): Promise<void>;
+  wakeAndRefresh(vmId: string): Promise<void>;
+  dismissT3Removal(name: string): Promise<void>;
   inspectLocalProject(localPath: string): Promise<LocalProject>;
   addProject(vmId: string, localPath: string, includeEnvFiles: boolean): Promise<AddProjectResult>;
   pushFolder(

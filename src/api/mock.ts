@@ -57,6 +57,9 @@ export function mockMachine(machine: Partial<Machine> & { name: string }): Machi
     createdAt: "2026-12-23T08:00:00Z",
     localPort: null,
     t3ServerVersion: null,
+    paired: false,
+    cacheStale: false,
+    latestThread: null,
     ...machine,
   };
 }
@@ -111,9 +114,9 @@ const TOPICS: Topics = {
   fleet: {
     machines: [
       mockMachine({ name: "worker-02" }),
-      mockMachine({ name: "calm-otter", powerState: "running", status: "running", localPort: 42700, t3ServerVersion: "0.1.17" }),
+      mockMachine({ name: "calm-otter", powerState: "running", status: "running", localPort: 42700, t3ServerVersion: "0.1.17", paired: true, latestThread: "thread-1" }),
       mockMachine({ name: "worker-01", powerState: "waking" }),
-      mockMachine({ name: "brave-heron", localPort: 42701 }),
+      mockMachine({ name: "brave-heron", localPort: 42701, paired: true, cacheStale: true, latestThread: "thread-2" }),
     ],
     refreshedAt: "2026-12-23T08:00:00Z",
     error: null,
@@ -301,7 +304,12 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
     },
     foreignLeases: async () => [],
     setDeleteLock: async (id, locked) => change(id, { locked }),
-    deleteMachine: async (id) => setMachines(topics.fleet.machines.filter((m) => m.id !== id)),
+    deleteMachine: async (id) => {
+      const { machines, t3Removals = [] } = topics.fleet;
+      const paired = machines.filter((m) => m.id === id && m.paired).map((m) => m.name);
+      const left = machines.filter((m) => m.id !== id);
+      send("fleet", { ...topics.fleet, machines: left, t3Removals: [...t3Removals, ...paired] });
+    },
     getCatalog: async () => CATALOG,
     createMachine: async (machine) => {
       const name = machine.name ?? "swift-ibis";
@@ -315,6 +323,10 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
       const known = topics.fleet.machines.find((m) => m.id === id)?.localPort;
       change(id, { localPort: known ?? 42702, t3ServerVersion: topics.provisioning.desktopVersion });
     },
+    openInT3Code: async (id) => change(id, { paired: true }),
+    wakeAndRefresh: async (id) => change(id, { powerState: "running", status: "running", cacheStale: false }),
+    dismissT3Removal: async (name) =>
+      send("fleet", { ...topics.fleet, t3Removals: topics.fleet.t3Removals?.filter((n) => n !== name) }),
     inspectLocalProject: async (localPath) => {
       const name = localPath.split("/").filter(Boolean).pop() || "project";
       return {

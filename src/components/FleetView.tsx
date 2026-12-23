@@ -7,6 +7,7 @@ import { Header } from "./Header";
 import { IdleNudgeBanner } from "./IdleNudgeBanner";
 import { PauseAll } from "./PauseAll";
 import { PowerBadge } from "./PowerBadge";
+import { T3Removals } from "./T3Removals";
 import { WorkerPoolBanner } from "./WorkerPoolBanner";
 
 const byName = (a: Machine, b: Machine) => a.name.localeCompare(b.name, undefined, { numeric: true });
@@ -47,6 +48,7 @@ export function FleetView({ fleet, onOpen, onNew, onSettings }: Props) {
       <main>
         {fleet?.error && <p role="alert">{fleet.error}</p>}
         <CleanupWarnings names={fleet?.cleanupWarnings ?? []} />
+        <T3Removals names={fleet?.t3Removals ?? []} />
         <WorkerPoolBanner />
         <IdleNudgeBanner />
         {problems.map((problem) => (
@@ -60,6 +62,7 @@ export function FleetView({ fleet, onOpen, onNew, onSettings }: Props) {
               <li key={machine.id}>
                 <button type="button" className="machine" onClick={() => onOpen(machine)}>
                   <span className="name">{machine.name}</span>
+                  {machine.cacheStale && <span className="stale">May be stale</span>}
                   <PowerBadge machine={machine} />
                 </button>
               </li>

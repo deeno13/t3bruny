@@ -53,6 +53,20 @@ function IdlePolicySettings() {
           </select>
         </label>
       )}
+      <label className="setting-row">
+        Idle Tunnel Teardown after
+        <select
+          aria-label="Idle Tunnel Teardown after"
+          value={settings.idleTeardownMinutes}
+          onChange={(event) => save({ idleTeardownMinutes: Number(event.target.value) })}
+        >
+          {[1, 3, 5, 10, 15, 30].map((minutes) => (
+            <option key={minutes} value={minutes}>
+              {minutes} min
+            </option>
+          ))}
+        </select>
+      </label>
       {error && <p role="alert">{error}</p>}
     </div>
   );
