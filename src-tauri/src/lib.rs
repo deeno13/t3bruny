@@ -10,6 +10,7 @@ pub mod poller;
 pub mod port_links;
 pub mod process;
 pub mod store;
+pub mod transport;
 mod tray;
 
 pub use tray::run;

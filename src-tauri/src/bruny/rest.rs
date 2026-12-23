@@ -138,6 +138,11 @@ impl BrunyRestClient {
         }
     }
 
+    pub async fn get_vm(&self, id: &str) -> Result<Vm, BrunyApiError> {
+        self.send(self.get(&format!("vms/{}", urlencoding::encode(id))))
+            .await
+    }
+
     /// A page of the account's activity, newest first. `events::EventsHub` is what polls it.
     pub async fn events(&self, cursor: Option<&str>) -> Result<Page<BrunyEvent>, BrunyApiError> {
         self.page("events", cursor).await

@@ -50,14 +50,15 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building t3bruny")
-        .run(|_, event| {
+        .run(|handle, event| match event {
             // A tray app keeps running with its window closed.
-            if let tauri::RunEvent::ExitRequested {
+            tauri::RunEvent::ExitRequested {
                 api, code: None, ..
-            } = event
-            {
-                api.prevent_exit();
-            }
+            } => api.prevent_exit(),
+            // The process ends without dropping anything, and an SSH session left behind would
+            // keep its machine from pausing.
+            tauri::RunEvent::Exit => handle.state::<Arc<App>>().transport.close_all(),
+            _ => {}
         });
 }
 

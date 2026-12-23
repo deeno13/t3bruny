@@ -10,9 +10,11 @@ use crate::paths::AppPaths;
 use crate::poller::{self, Cadence};
 use crate::process;
 use crate::store::{Settings, Store};
+use crate::transport::{BrunyAccess, PrivateSshTunnel, SshIdentity};
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -76,6 +78,7 @@ pub struct App {
     pub store: Store,
     pub events: EventsHub,
     pub leases: Arc<dyn LeaseGuard>,
+    pub transport: Arc<PrivateSshTunnel>,
     env: AuthEnv,
     /// Held while looking for the CLI and credentials, so that happens once at a time.
     connection: tokio::sync::Mutex<Connection>,
@@ -95,12 +98,14 @@ impl App {
         emit: UiEmitter,
     ) -> Result<Arc<Self>> {
         let store = Store::open(paths.state_file())?;
-        Ok(Arc::new(Self {
+        let identity = SshIdentity::new(&paths);
+        Ok(Arc::new_cyclic(|app: &Weak<Self>| Self {
             paths,
             clock,
             store,
             events: EventsHub::default(),
             leases,
+            transport: Arc::new(PrivateSshTunnel::new("ssh", identity, app.clone())),
             env,
             connection: Default::default(),
             fleet: Default::default(),
@@ -261,5 +266,13 @@ impl App {
             Ok(value) => (self.emit)(topic, value),
             Err(e) => tracing::error!("could not send {topic} to the UI: {e}"),
         }
+    }
+}
+
+#[async_trait]
+impl BrunyAccess for Weak<App> {
+    async fn bruny(&self) -> Option<(Arc<BrunyRestClient>, BrunyCli)> {
+        let app = self.upgrade()?;
+        Some((app.client().await?, app.cli().await?))
     }
 }
