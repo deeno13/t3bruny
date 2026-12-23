@@ -1,22 +1,32 @@
 //! One T3-Managed Machine as its proxy sees it: how to reach it, and what is kept of it.
 
 use super::auth::{self, Auth};
-use super::upstream::Server;
+use super::cache::{CaptureManifest, Recordings};
+use super::phase::{PhaseGate, ProxyPhase};
+use super::queue::Queue;
+use super::turns::Turns;
+use super::upstream::{Calls, Server};
 use crate::bruny::PowerState;
 use crate::clock::SharedClock;
 use crate::contracts::{ProxyRuntime, Transport, TransportError, TunnelEndpoint};
+use crate::paths::AppPaths;
 use crate::process::redact;
 use crate::store::{MachineRecord, ProxyRecord, Store};
 use anyhow::{Context, Result, ensure};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often and how far apart queued messages are tried on a machine just reached: its T3 server
+/// may still be starting.
+const DELIVERY_ATTEMPTS: u32 = 3;
+const DELIVERY_RETRY: Duration = Duration::from_secs(1);
 
 /// What every machine's proxy shares with the rest of the app.
 #[derive(Clone)]
@@ -25,15 +35,25 @@ pub struct ProxyContext {
     pub runtime: Arc<dyn ProxyRuntime>,
     pub store: Arc<Store>,
     pub clock: SharedClock,
+    pub paths: AppPaths,
 }
 
 pub struct ProxyMachine {
     pub vm_id: String,
     pub auth: Auth,
     pub(super) http: reqwest::Client,
-    context: ProxyContext,
-    /// Held while waking the machine, so that requests arriving together wake it once.
-    waking: tokio::sync::Mutex<()>,
+    pub(super) context: ProxyContext,
+    pub(super) gate: PhaseGate,
+    pub(super) recordings: Recordings,
+    pub(super) queue: Queue,
+    pub(super) turns: Mutex<Turns>,
+    /// Held while the proxy goes live or stops being it, so that requests arriving together wake
+    /// the machine once, and no tunnel closes under one that has just been reached.
+    connecting: tokio::sync::Mutex<()>,
+    /// Whether the machine is being woken, which can take a minute.
+    waking: watch::Sender<bool>,
+    /// Held during a Capture.
+    pub(super) capturing: tokio::sync::Mutex<()>,
     stopped: watch::Sender<bool>,
 }
 
@@ -60,14 +80,30 @@ impl ProxyMachine {
             vm_id: vm_id.to_owned(),
             auth: Auth::new(context.clock.clone()),
             http,
+            gate: PhaseGate::new(context.clock.clone(), context.runtime.power_state(vm_id)),
+            recordings: Recordings::open(context.paths.recordings_dir(vm_id)),
+            queue: Queue::load(context.paths.queue_file(vm_id)),
+            turns: Mutex::default(),
             context,
-            waking: Default::default(),
+            connecting: Default::default(),
+            waking: watch::Sender::new(false),
+            capturing: Default::default(),
             stopped: watch::Sender::new(false),
         }))
     }
 
     pub fn clock(&self) -> &SharedClock {
         &self.context.clock
+    }
+
+    pub fn phase(&self) -> ProxyPhase {
+        self.gate.phase()
+    }
+
+    /// What the last Capture holds.
+    pub fn manifest(&self) -> Option<CaptureManifest> {
+        let manifest = |capture: &super::cache::Capture| capture.manifest.clone();
+        self.recordings.with(|r| r.capture.as_ref().map(manifest))
     }
 
     pub fn power_state(&self) -> Option<PowerState> {
@@ -105,43 +141,81 @@ impl ProxyMachine {
         })
     }
 
-    /// The machine's T3 server, with a tunnel open to it. A Paused machine is woken only if
-    /// `wake`: for what a person or an agent asked for.
+    /// The machine's T3 server, with a tunnel open to it. Unless `wake`, for what a person or an
+    /// agent asked for, a Paused machine is not woken and a tunnel closed on purpose stays closed.
+    /// Every message queued for the machine is there before this answers.
     pub async fn server(&self, wake: bool) -> Result<Server, Unreachable> {
+        self.observe_power().await;
+        if self.gate.is_live() {
+            match self.tunnel().await {
+                Ok(server) => return Ok(server),
+                Err(Unreachable::Asleep) => self.gate.found_asleep(),
+                Err(e) => {
+                    self.gate.lost();
+                    return Err(e);
+                }
+            }
+        }
+        // T3 Code retries its streams for as long as they are on screen: Bruny need not be asked
+        // each time.
+        if !wake && (self.gate.is_resting() || self.is_known_asleep()) {
+            return Err(Unreachable::Asleep);
+        }
+        self.reconnect(wake).await
+    }
+
+    /// The tunnel to the machine's T3 server, opened if need be. Never wakes the machine.
+    async fn tunnel(&self) -> Result<Server, Unreachable> {
+        let token = self.upstream_token()?;
+        match self.context.transport.ensure_tunnel(&self.vm_id).await {
+            Ok(endpoint) => Ok(Server { endpoint, token }),
+            Err(TransportError::NotRunning) => Err(Unreachable::Asleep),
+            Err(TransportError::Failed(e)) => Err(Unreachable::Failed(redact(&e.to_string()))),
+        }
+    }
+
+    pub(super) fn upstream_token(&self) -> Result<String, Unreachable> {
         let token = self.record().and_then(|r| r.proxy.upstream_token);
-        let token = token.ok_or_else(|| {
-            Unreachable::Failed("T3 Code is not set up on this machine yet".into())
-        })?;
-        let endpoint = if wake {
-            self.wake().await
-        } else if self.is_known_asleep() {
-            // T3 Code retries its streams for as long as they are on screen: Bruny need not be
-            // asked each time.
-            Err(Unreachable::Asleep)
-        } else {
-            self.tunnel().await
-        }?;
-        Ok(Server { endpoint, token })
+        token.ok_or_else(|| Unreachable::Failed("T3 Code is not set up on this machine yet".into()))
     }
 
-    async fn tunnel(&self) -> Result<TunnelEndpoint, Unreachable> {
-        let tunnel = self.context.transport.ensure_tunnel(&self.vm_id).await;
-        tunnel.map_err(|e| match e {
-            TransportError::NotRunning => Unreachable::Asleep,
-            TransportError::Failed(e) => Unreachable::Failed(redact(&e.to_string())),
-        })
-    }
-
-    async fn wake(&self) -> Result<TunnelEndpoint, Unreachable> {
-        let _waking = self.waking.lock().await;
+    /// Reaches the machine and goes live, waking it first if `wake`.
+    pub(super) async fn reconnect(&self, wake: bool) -> Result<Server, Unreachable> {
+        let mut waking = self.waking.subscribe();
+        let _connecting = tokio::select! {
+            connecting = self.connecting.lock() => connecting,
+            // What may not wake the machine does not wait for a wake either.
+            _ = waking.wait_for(|waking| *waking), if !wake => return Err(Unreachable::Asleep),
+        };
+        if self.gate.is_live() {
+            return self.tunnel().await;
+        }
         if self.is_known_asleep() {
             // A tunnel left from before a pause made elsewhere would pass for a running machine.
-            self.context.transport.close_tunnel(&self.vm_id).await;
+            self.close_tunnel().await;
         }
-        match self.tunnel().await {
-            Err(Unreachable::Asleep) => {}
-            reached => return reached,
+        let server = match self.tunnel().await {
+            Err(Unreachable::Asleep) if wake => self.wake().await?,
+            Err(Unreachable::Asleep) => {
+                self.gate.found_asleep();
+                return Err(Unreachable::Asleep);
+            }
+            reached => reached?,
+        };
+        self.go_live(&server).await?;
+        Ok(server)
+    }
+
+    async fn wake(&self) -> Result<Server, Unreachable> {
+        /// Resets the flag even if the request that wakes the machine is given up.
+        struct Waking<'a>(&'a watch::Sender<bool>);
+        impl Drop for Waking<'_> {
+            fn drop(&mut self) {
+                self.0.send_replace(false);
+            }
         }
+        self.waking.send_replace(true);
+        let _waking = Waking(&self.waking);
         tracing::info!("waking {} for T3 Code", self.vm_id);
         let woken = self.context.runtime.request_wake(&self.vm_id).await;
         woken.map_err(|e| Unreachable::WakeFailed(redact(&format!("{e:#}"))))?;
@@ -151,9 +225,94 @@ impl ProxyMachine {
         })
     }
 
+    /// Goes live once the machine has every queued message.
+    async fn go_live(&self, server: &Server) -> Result<(), Unreachable> {
+        let mut attempt = 1;
+        loop {
+            match self.deliver_queue(server).await {
+                Ok(()) => {
+                    // It may have changed while nothing was recorded of it.
+                    self.changed();
+                    let live = || self.gate.go_live(self.power_state());
+                    if self.queue.go_live_if_empty(live) {
+                        return Ok(());
+                    }
+                }
+                Err(e) if attempt == DELIVERY_ATTEMPTS => {
+                    self.close_tunnel().await;
+                    let why = redact(&format!("queued messages were not delivered: {e:#}"));
+                    return Err(Unreachable::Failed(why));
+                }
+                Err(_) => {
+                    attempt += 1;
+                    tokio::time::sleep(DELIVERY_RETRY).await;
+                }
+            }
+        }
+    }
+
+    /// Hands the machine the queued commands, each once the one before was answered. One sent
+    /// again because its answer was lost is still carried out once: T3 knows it by its
+    /// `commandId`.
+    async fn deliver_queue(&self, server: &Server) -> Result<()> {
+        let Some(mut next) = self.queue.first() else {
+            return Ok(());
+        };
+        let mut calls = Calls::one_by_one(server).await?;
+        loop {
+            let answer = calls.call("orchestration.dispatchCommand", next).await?;
+            if let Err(refusal) = answer {
+                tracing::warn!("{} refused a queued command: {refusal}", self.vm_id);
+            }
+            self.queue.delivered()?;
+            match self.queue.first() {
+                Some(command) => next = command,
+                None => return Ok(()),
+            }
+        }
+    }
+
     /// Whether Bruny last reported it as anything but running.
-    fn is_known_asleep(&self) -> bool {
+    pub(super) fn is_known_asleep(&self) -> bool {
         self.power_state().is_some_and(|p| p != PowerState::Running)
+    }
+
+    /// Takes in what Bruny reports by now.
+    pub(super) async fn observe_power(&self) {
+        if self.gate.report(self.power_state()) {
+            let _connecting = self.connecting.lock().await;
+            if !self.gate.is_live() {
+                self.close_tunnel().await;
+            }
+        }
+    }
+
+    pub(super) async fn close_tunnel(&self) {
+        self.context.transport.close_tunnel(&self.vm_id).await;
+    }
+
+    /// Leaves the machine alone and closes its tunnel, unless it was used since `idle_since`.
+    pub(super) async fn tear_down(&self, idle_since: DateTime<Utc>) -> bool {
+        let _connecting = self.connecting.lock().await;
+        let rests = self.gate.rest_if_idle(idle_since);
+        if rests {
+            self.close_tunnel().await;
+        }
+        rests
+    }
+
+    /// Answers recorded so far may no longer describe the machine.
+    pub(super) fn changed(&self) {
+        self.recordings.with(|recorded| recorded.cache.epoch += 1);
+    }
+
+    /// Counts something a person or an agent does on the live machine, until the answer is
+    /// dropped. `None`: it is not live, so the machine has to be reached first.
+    pub(super) fn begin_action(self: &Arc<Self>) -> Option<Action> {
+        self.gate.begin_action().then(|| {
+            self.changed();
+            Action(self.clone())
+        })
     }
 
     /// Closes the tunnel a server fell silent on, so the next request looks at the machine anew
@@ -162,7 +321,7 @@ impl ProxyMachine {
         let transport = &self.context.transport;
         if transport.tunnel_endpoint(&self.vm_id) == Some(endpoint) {
             tracing::warn!("{} fell silent; closing its tunnel", self.vm_id);
-            transport.close_tunnel(&self.vm_id).await;
+            self.close_tunnel().await;
         }
     }
 
@@ -174,9 +333,14 @@ impl ProxyMachine {
             Err(Unreachable::Asleep) => return Ok(()),
             Err(e) => anyhow::bail!("{e}"),
         };
+        self.identify(&server).await.map(|_| ())
+    }
+
+    /// The descriptor of the T3 server, kept along with its session.
+    pub(super) async fn identify(&self, server: &Server) -> Result<Value> {
         let (descriptor, session) = tokio::try_join!(
-            self.get_json(&server, "/.well-known/t3/environment"),
-            self.get_json(&server, "/api/auth/session"),
+            self.get_json(server, "/.well-known/t3/environment"),
+            self.get_json(server, "/api/auth/session"),
         )?;
         let id = descriptor["environmentId"].as_str();
         ensure!(id.is_some(), "the T3 server did not say which one it is");
@@ -193,7 +357,8 @@ impl ProxyMachine {
         self.update(|proxy| {
             proxy.descriptor = Some(descriptor.clone());
             proxy.auth_session = Some(session.clone());
-        })
+        })?;
+        Ok(descriptor)
     }
 
     async fn get_json(&self, server: &Server, target: &str) -> Result<Value> {
@@ -215,6 +380,16 @@ impl ProxyMachine {
         async move {
             let _ = stopped.wait_for(|stopped| *stopped).await;
         }
+    }
+}
+
+/// Something under way on the machine that its tunnel stays open for.
+pub(super) struct Action(Arc<ProxyMachine>);
+
+impl Drop for Action {
+    fn drop(&mut self) {
+        self.0.changed();
+        self.0.gate.end_action();
     }
 }
 

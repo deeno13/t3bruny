@@ -121,10 +121,10 @@ impl Transport for Proxy {
     }
 }
 
-struct Desktop {
-    bruny: Arc<MockBruny>,
-    root: tempfile::TempDir,
-    app: Arc<App>,
+pub struct Desktop {
+    pub bruny: Arc<MockBruny>,
+    pub root: tempfile::TempDir,
+    pub app: Arc<App>,
 }
 
 /// Signed in as the CLI's config file says, which also has the mock's address.
@@ -140,7 +140,7 @@ fn open(root: &tempfile::TempDir, clock: SharedClock) -> Arc<App> {
 }
 
 impl Desktop {
-    async fn new(clock: SharedClock) -> Self {
+    pub async fn new(clock: SharedClock) -> Self {
         let bruny = Arc::new(MockBruny::start().await);
         let root = tempfile::tempdir().unwrap();
         let paths = AppPaths::under(root.path());
@@ -169,12 +169,12 @@ impl Desktop {
         proxy
     }
 
-    fn record(&self, vm_id: &str) -> MachineRecord {
+    pub fn record(&self, vm_id: &str) -> MachineRecord {
         self.app.store.read(|s| s.machines[vm_id].clone())
     }
 
     /// A machine that runs until it is paused.
-    fn pausable(&self, id: &str, name: &str) {
+    pub fn pausable(&self, id: &str, name: &str) {
         let path = format!("/v1/vms/{id}");
         self.bruny.then(&path, 200, vm(id, name, "running"));
         self.bruny.on(&path, 200, vm(id, name, "stopped"));
@@ -195,7 +195,7 @@ fn operation(id: &str, kind: &str, status: &str) -> Value {
     json!({ "id": id, "kind": kind, "status": status, "vm_id": "vm-1", "error": null })
 }
 
-const PAUSE: PauseOptions = PauseOptions {
+pub const PAUSE: PauseOptions = PauseOptions {
     include_foreign_leased: false,
 };
 

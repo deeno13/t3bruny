@@ -17,6 +17,7 @@ use std::time::Duration;
 use t3bruny_lib::bruny::PowerState;
 use t3bruny_lib::clock::FakeClock;
 use t3bruny_lib::contracts::{ProxyRuntime, Transport, TransportError, TunnelEndpoint};
+use t3bruny_lib::paths::AppPaths;
 use t3bruny_lib::proxy::upstream::Upstream;
 use t3bruny_lib::proxy::{ProxyContext, ProxyMachine, ProxyManager, serve};
 use t3bruny_lib::store::{MachineRecord, Store};
@@ -265,6 +266,7 @@ impl Proxy {
             runtime: vm.clone(),
             store: store.clone(),
             clock: clock.clone(),
+            paths: AppPaths::under(root.path()),
         };
         let machine = ProxyMachine::new(VM, context.clone()).unwrap();
         machine

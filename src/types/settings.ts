@@ -35,6 +35,8 @@ export interface Settings {
   planTier: PlanTierOverride;
   /** How long a running Machine is idle before an Idle Nudge. */
   idleNudgeMinutes: number;
+  /** How long a T3-Managed Machine goes unused before its tunnel closes. */
+  idleTeardownMinutes: number;
   mcpPort: number;
   workerPool: WorkerPoolSettings;
 }

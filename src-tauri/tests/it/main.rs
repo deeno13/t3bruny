@@ -22,6 +22,8 @@ mod projects;
 #[cfg(unix)]
 mod provision;
 mod proxy;
+#[cfg(unix)]
+mod proxy_cache;
 mod rest;
 mod support;
 #[cfg(unix)]

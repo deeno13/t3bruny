@@ -10,8 +10,8 @@
 use super::auth::TicketUse;
 use super::upstream::{PING, SILENCE, Upstream};
 use super::{
-    M, ProxyMachine, Relay, Unreachable, answer_head, query_param, query_without, relay,
-    unauthorized,
+    Credential, M, ProxyMachine, Relay, Unreachable, answer_head, query_param, query_without,
+    relay, unauthorized,
 };
 use crate::process::redact;
 use axum::body::Body;
@@ -58,7 +58,7 @@ pub(super) async fn stream(
     }
     let route = Relay {
         target,
-        authorized: true,
+        credential: Credential::Proxy,
         wake: false,
     };
     relay(&m, parts, body, route).await
@@ -99,8 +99,14 @@ pub(super) async fn socket(
     };
     match server.connect(&target).await {
         Ok(up) => upgrade.on_upgrade(move |down| async move {
+            // Of what a person does here only dictation is certain not to be a heartbeat.
+            let used = || {
+                if asleep == Asleep::Wakes {
+                    m.gate.used();
+                }
+            };
             tokio::select! {
-                () = pump(down, up) => {}
+                () = pump(down, up, used) => {}
                 () = m.stopped() => {}
             }
         }),
@@ -151,7 +157,8 @@ fn leaves_its_route(path: &str) -> bool {
 
 /// Passes frames both ways until either side ends, close code and reason included: T3 Code reads
 /// them to tell a closed tab from a stream to reopen.
-async fn pump(down: WebSocket, up: Upstream) {
+/// `used` is told of every message from T3 Code.
+async fn pump(down: WebSocket, up: Upstream, used: impl Fn()) {
     let (mut to_client, mut from_client) = down.split();
     let (mut to_machine, mut from_machine) = up.split();
     let upward = async {
@@ -159,7 +166,10 @@ async fn pump(down: WebSocket, up: Upstream) {
         loop {
             let msg = tokio::select! {
                 msg = from_client.next() => match msg {
-                    Some(Ok(msg)) => machine_message(msg),
+                    Some(Ok(msg)) => {
+                        used();
+                        machine_message(msg)
+                    }
                     _ => break,
                 },
                 _ = ping.tick() => Some(UpMsg::Ping(Default::default())),

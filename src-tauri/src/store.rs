@@ -88,6 +88,8 @@ pub struct Settings {
     pub plan_tier: PlanTierOverride,
     /// How long a running Machine is idle before an Idle Nudge (Trial and unknown plans).
     pub idle_nudge_minutes: u32,
+    /// How long a T3-Managed Machine goes unused before Idle Tunnel Teardown.
+    pub idle_teardown_minutes: u32,
     /// The loopback port of the embedded MCP server.
     pub mcp_port: u16,
     pub worker_pool: WorkerPoolSettings,
@@ -101,6 +103,7 @@ impl Default for Settings {
             launchers: LauncherSettings::default(),
             plan_tier: PlanTierOverride::default(),
             idle_nudge_minutes: crate::idle_nudge::DEFAULT_MINUTES,
+            idle_teardown_minutes: crate::proxy::DEFAULT_IDLE_TEARDOWN_MINUTES,
             mcp_port: crate::mcp::DEFAULT_PORT,
             worker_pool: WorkerPoolSettings::default(),
         }

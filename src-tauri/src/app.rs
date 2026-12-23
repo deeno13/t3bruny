@@ -22,7 +22,7 @@ use crate::proxy::{ProxyContext, ProxyManager};
 use crate::store::{MachineRecord, Settings, Store};
 use crate::telemetry::{self, ActivityItem, MetricsSnapshot, Telemetry};
 use crate::transport::{BrunyAccess, PrivateSshTunnel, SshIdentity};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::Serialize;
 use std::sync::{Arc, Mutex, Weak};
@@ -129,6 +129,7 @@ impl App {
                 runtime: Arc::new(app.clone()),
                 store: store.clone(),
                 clock: clock.clone(),
+                paths: paths.clone(),
             });
             Self {
                 paths,
@@ -157,6 +158,7 @@ impl App {
 
     /// Serves the proxies and polls for as long as the app runs.
     pub async fn run(self: Arc<Self>) {
+        self.lifecycle.set_proxy(Arc::new(Arc::downgrade(&self)));
         self.proxies.start_all().await;
         let open = || self.popover_open.subscribe();
         let fleet = poller::run(self.clock.clone(), FLEET, open(), || self.refresh_fleet());
@@ -439,13 +441,14 @@ impl ProxyRuntime for Weak<App> {
         Some(vms.iter().find(|vm| vm.id == vm_id)?.power_state())
     }
 
-    /// Turns are not observed yet, and one that may be running must not be cut off.
-    fn has_active_turn(&self, _vm_id: &str) -> bool {
-        true
+    fn has_active_turn(&self, vm_id: &str) -> bool {
+        self.upgrade()
+            .is_some_and(|app| app.proxies.has_active_turn(vm_id))
     }
 
-    async fn capture(&self, _vm_id: &str) -> Result<()> {
-        bail!("Captures are not recorded yet")
+    async fn capture(&self, vm_id: &str) -> Result<()> {
+        let app = self.upgrade().context("t3bruny is quitting")?;
+        app.proxies.capture(vm_id).await
     }
 
     async fn request_wake(&self, vm_id: &str) -> Result<()> {

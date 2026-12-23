@@ -72,6 +72,21 @@ impl ProxyManager {
         running.get(vm_id).map(|r| r.machine.clone())
     }
 
+    /// Whether an agent works on the machine. False for a Plain VM: nothing looks into those.
+    pub fn has_active_turn(&self, vm_id: &str) -> bool {
+        match self.machine(vm_id) {
+            Some(machine) => machine.has_active_turn(),
+            // Its proxy is not up yet.
+            None => (self.context.store).read(|state| state.machines.contains_key(vm_id)),
+        }
+    }
+
+    /// Records the machine's T3 state right before it is paused.
+    pub async fn capture(&self, vm_id: &str) -> Result<()> {
+        let machine = self.machine(vm_id).context("its proxy does not run")?;
+        machine.capture_before_pause().await.map(|_| ())
+    }
+
     /// A link to pair T3 Code with the machine, good for one use within 15 minutes.
     pub fn pairing_url(&self, vm_id: &str) -> Result<String> {
         let machine = self.machine(vm_id).context("its proxy does not run")?;
@@ -80,7 +95,8 @@ impl ProxyManager {
         Ok(format!("http://127.0.0.1:{port}/pair#token={code}"))
     }
 
-    /// Frees the machine's port and closes its sockets and tunnel, for when it is deleted.
+    /// Frees the machine's port, closes its sockets and tunnel and drops what was recorded, for
+    /// when it is deleted.
     pub async fn stop(&self, vm_id: &str) {
         let _changing = self.changing.lock().await;
         let running = self.running.lock().unwrap().remove(vm_id);
@@ -94,14 +110,19 @@ impl ProxyManager {
             if ended.is_err() {
                 server.abort();
             }
+            machine.recordings.delete();
+            machine.queue.delete();
         }
         self.context.transport.close_tunnel(vm_id).await;
     }
 
     /// Stops every proxy without waiting, for when the app quits.
     pub fn stop_all(&self) {
-        for (_, running) in self.running.lock().unwrap().drain() {
+        for (vm_id, running) in self.running.lock().unwrap().drain() {
             running.machine.stop();
+            if let Err(e) = running.machine.recordings.save() {
+                tracing::warn!("could not save what was recorded of {vm_id}: {e:#}");
+            }
         }
     }
 }

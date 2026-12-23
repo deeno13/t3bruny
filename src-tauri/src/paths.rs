@@ -92,6 +92,12 @@ impl AppPaths {
         self.data_dir.join("ssh")
     }
 
+    /// The chat messages accepted for a machine that it does not have yet.
+    pub fn queue_file(&self, vm_id: &str) -> PathBuf {
+        let name = format!("{}.json", urlencoding::encode(vm_id));
+        self.data_dir.join("queued").join(name)
+    }
+
     /// The `bruny` CLI's own config: `~/Library/Application Support/bruny/config.json` on macOS,
     /// `~/.config/bruny/config.json` on Linux. One inside WSL is read through `wsl.exe` instead.
     pub fn bruny_cli_config(&self) -> PathBuf {
@@ -120,6 +126,8 @@ mod tests {
         for path in [
             paths.state_file(),
             paths.ssh_dir(),
+            paths.recordings_dir("a/../../b"),
+            paths.queue_file("vm-1"),
             paths.cache_dir().into(),
             paths.bruny_cli_config(),
             paths.home_dir().into(),

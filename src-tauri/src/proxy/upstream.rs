@@ -179,13 +179,30 @@ pub(super) fn id_key(id: &Value) -> String {
 }
 
 /// A short-lived RPC connection of the proxy's own.
-struct Calls {
+pub(super) struct Calls {
     socket: Upstream,
     parts: FrameParts,
     deadline: Instant,
 }
 
 impl Calls {
+    /// For calls made one after the other with `call`.
+    pub async fn one_by_one(server: &Server) -> Result<Self> {
+        Self::open(server, CALL_TIMEOUT).await
+    }
+
+    /// Answers once the server has: the success value or its failure message.
+    pub async fn call(&mut self, tag: &str, payload: Value) -> Result<Result<Value, String>> {
+        self.deadline = Instant::now() + CALL_TIMEOUT;
+        self.request(0, tag, payload).await?;
+        loop {
+            let messages = self.next().await.with_context(|| tag.to_owned())?;
+            if let Some(mut exit) = messages.into_iter().find(|m| m["_tag"] == "Exit") {
+                return Ok(exit_value(&mut exit["exit"]));
+            }
+        }
+    }
+
     async fn open(server: &Server, timeout: Duration) -> Result<Self> {
         Ok(Self {
             deadline: Instant::now() + timeout,

@@ -1,8 +1,9 @@
 //! What each T3 RPC is to the proxy: a person at work, a read whose answer can be recorded, or
 //! something T3 Code sends on its own. Adapted from t3boat (see NOTICE).
 //!
-//! Only `is_user_action` wakes a Paused machine. What the comments below say of recorded answers
-//! holds once Capture records any; until then a read waits for the machine.
+//! A person's request reaches the machine, waking a Paused one. So does a read that a person waits
+//! for when no recording answers it (`needs_machine`). Everything else is answered as recorded, or
+//! waits for the machine.
 
 use serde_json::Value;
 
@@ -60,6 +61,38 @@ pub const DEFERRABLE_COMMANDS: &[&str] = &["thread.visit", "thread.mark-unread"]
 /// completes. A wake outlasts T3 Code's 15 s slow-request warning; the message shows as sent
 /// meanwhile.
 pub const WAKING_COMMANDS: &[&str] = &["message.dispatch"];
+
+/// Whether the queued command is worth waking the machine for.
+pub fn wakes_when_queued(command: &Value) -> bool {
+    let kind = command["type"].as_str().unwrap_or_default();
+    WAKING_COMMANDS.contains(&kind)
+}
+
+/// A command that is accepted while the machine cannot be reached, and delivered once it is.
+pub fn is_queued_command(tag: &str, payload: &Value) -> bool {
+    let kind = payload["type"].as_str().unwrap_or_default();
+    tag == "orchestration.dispatchCommand"
+        && (WAKING_COMMANDS.contains(&kind) || DEFERRABLE_COMMANDS.contains(&kind))
+}
+
+/// Whether the request shows someone at work on the machine, which keeps its tunnel open. T3 Code
+/// marks chats as seen by itself.
+pub fn keeps_tunnel_open(tag: &str, payload: &Value) -> bool {
+    is_user_action(tag, payload) && (!is_queued_command(tag, payload) || wakes_when_queued(payload))
+}
+
+/// Whether a request no recording answers is worth reaching the machine for: a person asked, or
+/// waits for the answer.
+pub fn needs_machine(tag: &str, payload: &Value) -> bool {
+    is_user_action(tag, payload)
+        || matches!(
+            tag,
+            "orchestration.subscribeThread"
+                | "orchestration.subscribeCommandOutput"
+                | "scheduledTasks.subscribe"
+        )
+        || recorded_unary(tag, payload) && !is_side_info(tag, payload)
+}
 
 pub enum Recording {
     /// Snapshot first, then deltas: replay every item in order.
@@ -378,6 +411,26 @@ mod tests {
             "pullRequests.runAction",
             &json!({"number": 1})
         ));
+    }
+
+    #[test]
+    fn marking_a_chat_as_seen_waits_and_keeps_nothing_open() {
+        let dispatch = "orchestration.dispatchCommand";
+        for (kind, queued, used) in [
+            ("message.dispatch", true, true),
+            ("thread.visit", true, false),
+            ("thread.archive", false, true),
+        ] {
+            let command = json!({"type": kind});
+            assert_eq!(is_queued_command(dispatch, &command), queued, "{kind}");
+            assert_eq!(keeps_tunnel_open(dispatch, &command), used, "{kind}");
+        }
+        assert!(!keeps_tunnel_open(
+            "server.reportClientActivity",
+            &json!({})
+        ));
+        assert!(!needs_machine("orchestration.subscribeShell", &json!({})));
+        assert!(needs_machine("orchestration.subscribeThread", &json!({})));
     }
 
     #[test]

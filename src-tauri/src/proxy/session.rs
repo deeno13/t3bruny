@@ -1,9 +1,15 @@
-//! One T3 Code RPC socket. While the machine runs, messages pass through to its T3 server. While
-//! it is Paused the socket stays open: requests wait for the machine, and only what a person asks
-//! for wakes it. Adapted from t3boat (see NOTICE).
+//! One T3 Code RPC socket. While the machine is live, messages pass through to its T3 server and
+//! the answers are recorded. While it is not, the socket stays open and the recordings answer; what
+//! they cannot answer reaches for the machine if a person asked, and waits for it otherwise. Once
+//! the machine is live again the socket closes, for T3 Code to connect anew and catch up. Adapted
+//! from t3boat (see NOTICE).
 
+use super::assets;
+use super::cache::request_key;
 use super::classify;
-use super::machine::{ProxyMachine, Unreachable};
+use super::machine::{Action, ProxyMachine, Unreachable};
+use super::phase::ProxyPhase;
+use super::threads::{self, ThreadFlags};
 use super::upstream::{self, FrameParts, Upstream, id_key, messages, rpc_target};
 use crate::bruny::PowerState;
 use crate::contracts::TunnelEndpoint;
@@ -13,7 +19,7 @@ use axum::extract::ws::{CloseFrame, Message as DownMsg, WebSocket};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -29,14 +35,17 @@ const CONNECT_RETRY: Duration = Duration::from_secs(1);
 const LOOK: Duration = Duration::from_secs(1);
 /// How long it leaves a machine alone that is reported running but was found not to be.
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
+/// How long a socket about to close waits for the calls that woke the machine.
+const FINISH: Duration = Duration::from_secs(600);
+/// Closes the socket of a client that saw recordings, now that there is more to see.
+const BACK: &str = "the machine is back";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// Reaching a machine that may run.
+    /// Reaching a machine that may run; requests wait to see.
     Connecting,
-    /// Paused; requests wait.
-    Asleep,
-    Waking,
+    /// The recordings answer, maybe while the machine is reached.
+    Cached,
     Live,
 }
 
@@ -44,22 +53,29 @@ enum Internal {
     Reached(Result<(TunnelEndpoint, Box<Upstream>), Unreachable>),
     /// A whole message from the T3 server.
     Up(String),
-    UpstreamLost,
+    /// The connection counted by `Session::connection` ended.
+    UpstreamLost(u32),
 }
 
 pub(super) async fn run(machine: Arc<ProxyMachine>, socket: WebSocket, client_query: String) {
     tracing::info!("T3 Code connected to {}", machine.vm_id);
     let (down, mut from_client) = socket.split();
     let (tx, mut internal) = mpsc::unbounded_channel();
+    let mut phases = machine.gate.subscribe();
     let mut session = Session {
         m: machine.clone(),
         down,
         target: rpc_target(&client_query),
         phase: Phase::Connecting,
         up: None,
+        connection: 0,
         forwarded: HashMap::new(),
         held: Vec::new(),
-        was_running: false,
+        parked: HashSet::new(),
+        reaching: false,
+        wake_next: false,
+        behind: false,
+        closes_at: None,
         looked_at: Instant::now(),
         tx,
     };
@@ -68,6 +84,7 @@ pub(super) async fn run(machine: Arc<ProxyMachine>, socket: WebSocket, client_qu
     let stopped = machine.stopped();
     tokio::pin!(stopped);
     let reason = loop {
+        let closes_at = session.closes_at;
         let step = tokio::select! {
             msg = from_client.next() => match msg {
                 Some(Ok(DownMsg::Text(text))) => session.on_down(&text).await.map(|()| None),
@@ -75,10 +92,13 @@ pub(super) async fn run(machine: Arc<ProxyMachine>, socket: WebSocket, client_qu
                 Some(Ok(_)) => Ok(None),
             },
             Some(event) = internal.recv() => session.on_internal(event).await,
-            _ = look.tick(), if session.phase == Phase::Asleep => {
+            Ok(()) = phases.changed() => session.on_phase().await,
+            _ = look.tick(), if session.phase == Phase::Cached && !session.reaching => {
                 session.look();
                 Ok(None)
             }
+            () = tokio::time::sleep_until(closes_at.unwrap_or_else(Instant::now)),
+                if closes_at.is_some() => Ok(Some(BACK)),
             () = &mut stopped => Ok(Some("the proxy stopped")),
         };
         match step {
@@ -102,8 +122,15 @@ pub(super) async fn run(machine: Arc<ProxyMachine>, socket: WebSocket, client_qu
 
 /// A request sent upstream and not answered yet.
 struct Forwarded {
-    id: Value,
-    tag: String,
+    request: Value,
+    /// What its answer is recorded under.
+    key: String,
+    /// The epoch it was asked in.
+    epoch: u64,
+    /// Whether some of a stream came already.
+    started: bool,
+    /// Keeps the tunnel open until it is answered.
+    _action: Option<Action>,
 }
 
 struct Session {
@@ -114,12 +141,22 @@ struct Session {
     phase: Phase,
     /// To the T3 server; dropping it closes the socket there.
     up: Option<mpsc::UnboundedSender<UpMsg>>,
+    /// Counts the sockets upstream, to tell the loss of an earlier one.
+    connection: u32,
     /// By request id.
     forwarded: HashMap<String, Forwarded>,
     /// Requests waiting for the machine, in order.
     held: Vec<Value>,
-    /// While asleep: whether Bruny reported the machine running at the last look.
-    was_running: bool,
+    /// Ids of the subscriptions open here with nothing upstream.
+    parked: HashSet<String>,
+    /// Whether an attempt to reach the machine is under way.
+    reaching: bool,
+    /// Whether to wake the machine if that attempt finds it asleep.
+    wake_next: bool,
+    /// Whether recordings answered: the client has to catch up once the machine is live.
+    behind: bool,
+    /// Set once live again: when to close even if calls are still under way.
+    closes_at: Option<Instant>,
     /// When the machine was last found asleep.
     looked_at: Instant,
     tx: mpsc::UnboundedSender<Internal>,
@@ -127,6 +164,10 @@ struct Session {
 
 /// `Some(reason)` closes the client's socket so that T3 Code reconnects and resyncs.
 type Step = Result<Option<&'static str>>;
+
+fn chunk(id: &Value, values: Vec<Value>) -> Value {
+    json!({"_tag": "Chunk", "requestId": id, "values": values})
+}
 
 fn exit(id: &Value, exit: Value) -> Value {
     json!({"_tag": "Exit", "requestId": id, "exit": exit})
@@ -148,6 +189,14 @@ fn exit_interrupt(id: &Value) -> Value {
 
 fn tag(request: &Value) -> &str {
     request["tag"].as_str().unwrap_or_default()
+}
+
+fn is_subscription(request: &Value) -> bool {
+    classify::is_subscription(tag(request))
+}
+
+fn needs_machine(request: &Value) -> bool {
+    classify::needs_machine(tag(request), &request["payload"])
 }
 
 fn is_user_action(request: &Value) -> bool {
@@ -179,134 +228,375 @@ impl Session {
 
     async fn on_down(&mut self, text: &str) -> Result<()> {
         for msg in messages(text)? {
+            let id = id_key(&msg["requestId"]);
             match msg["_tag"].as_str().unwrap_or_default() {
                 // Whether this socket lives is for the proxy to say, whatever the machine does.
                 "Ping" => self.send(&json!({"_tag": "Pong"})).await?,
                 "Pong" => {}
-                "Request" => match self.phase {
-                    Phase::Live => self.forward(msg),
-                    Phase::Connecting => self.held.push(msg),
-                    Phase::Asleep | Phase::Waking => self.on_asleep(msg).await?,
-                },
-                "Interrupt" if self.unhold(&msg["requestId"]) => {
+                "Request" => self.on_request(msg).await?,
+                "Interrupt" if self.parked.remove(&id) || self.unhold(&id) => {
                     self.send(&exit_interrupt(&msg["requestId"])).await?;
                 }
                 // `Ack` among them: the server sends a stream on only as its chunks are acked.
-                _ => self.send_up(&msg),
+                _ => {
+                    if self.forwarded.contains_key(&id) {
+                        self.send_up(&msg);
+                    }
+                }
             }
         }
         Ok(())
     }
 
     /// Takes back a request that still waits.
-    fn unhold(&mut self, id: &Value) -> bool {
+    fn unhold(&mut self, id: &str) -> bool {
         let before = self.held.len();
-        self.held
-            .retain(|request| id_key(&request["id"]) != id_key(id));
+        self.held.retain(|request| id_key(&request["id"]) != id);
         before != self.held.len()
     }
 
-    /// A request to a machine that does not run. What T3 Code sends on its own is answered where
-    /// that is truthful, and otherwise waits for the machine; a person's request wakes it.
-    async fn on_asleep(&mut self, request: Value) -> Result<()> {
-        let (id, tag) = (&request["id"], tag(&request));
-        let answer = if tag == "server.probe" {
-            exit_success(id, json!({}))
-        } else if classify::is_void_signal(tag) {
-            exit_success(id, Value::Null)
-        } else if classify::is_background_probe(tag, &request["payload"]) {
-            exit_die(id, "The machine is asleep")
-        } else {
-            let wake = is_user_action(&request) && self.phase != Phase::Waking;
-            self.held.push(request);
-            if wake {
-                self.connect(true);
+    async fn on_request(&mut self, request: Value) -> Result<()> {
+        match self.phase {
+            Phase::Live => {
+                if let Some(request) = self.forward(request) {
+                    // The proxy just left the machine alone.
+                    self.park().await?;
+                    self.on_cached(request).await?;
+                }
             }
-            return Ok(());
+            Phase::Connecting if self.is_queueable(&request) => self.on_cached(request).await?,
+            Phase::Connecting => self.held.push(request),
+            Phase::Cached => self.on_cached(request).await?,
+        }
+        Ok(())
+    }
+
+    /// A request while the machine is not live: answered as recorded, or held for the machine,
+    /// which is reached for what a person asked.
+    async fn on_cached(&mut self, request: Value) -> Result<()> {
+        if self.is_queueable(&request) {
+            return self.queue(request).await;
+        }
+        if let Some(answer) = self.recorded(&request) {
+            return match answer {
+                Some(answer) => self.send(&answer).await,
+                None => Ok(()),
+            };
+        }
+        // With no Capture there is nothing on screen to click: T3 Code asks by itself.
+        let has_capture = self.m.recordings.with(|r| r.capture.is_some());
+        let wake = is_user_action(&request) || has_capture && needs_machine(&request);
+        self.held.push(request);
+        if wake {
+            self.reach_awake();
+        }
+        Ok(())
+    }
+
+    /// Whether to accept it now and deliver it later. Not past an earlier command that waits, which
+    /// it may build on.
+    fn is_queueable(&self, request: &Value) -> bool {
+        classify::is_queued_command(tag(request), &request["payload"])
+            && !self
+                .held
+                .iter()
+                .any(|held| tag(held).starts_with("orchestration.") && is_user_action(held))
+    }
+
+    async fn queue(&mut self, request: Value) -> Result<()> {
+        let (id, command) = (&request["id"], &request["payload"]);
+        let answer = match self.m.queue.push(command, &self.m.gate) {
+            Ok(true) => {
+                self.behind = true;
+                if classify::wakes_when_queued(command) {
+                    self.reach_awake();
+                }
+                let capture = |r: &mut super::cache::Recorded| Some(r.capture.as_ref()?.sequence());
+                let sequence = self.m.recordings.with(capture).unwrap_or_default();
+                exit_success(id, json!({"sequence": sequence}))
+            }
+            Ok(false) => {
+                self.held.push(request);
+                self.reach_awake();
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::error!("could not keep a message for {}: {e:#}", self.m.vm_id);
+                exit_die(id, "The message could not be saved")
+            }
         };
         self.send(&answer).await
     }
 
-    fn forward(&mut self, request: Value) {
-        let forwarded = Forwarded {
-            id: request["id"].clone(),
-            tag: tag(&request).to_owned(),
+    /// What can be said without the machine: `Some(None)` leaves a stream open with nothing on it.
+    /// `None`: only the machine can answer.
+    fn recorded(&mut self, request: &Value) -> Option<Option<Value>> {
+        let (id, tag, payload) = (&request["id"], tag(request), &request["payload"]);
+        if tag == "server.probe" {
+            return Some(Some(exit_success(id, json!({}))));
+        }
+        if classify::is_void_signal(tag) {
+            return Some(Some(exit_success(id, Value::Null)));
+        }
+        if classify::SILENT_STREAMS.contains(&tag) {
+            self.open_parked(id);
+            return Some(None);
+        }
+        let key = request_key(tag, payload);
+        let now = self.m.clock().now();
+        let recordings = &self.m.recordings;
+        if classify::is_background_probe(tag, payload) {
+            let answer = recordings.with(|r| r.cache.unary(&key, true, now));
+            // The URL of an image that is not stored would only fail to load.
+            let answer = answer.filter(|answer| {
+                tag != "assets.createUrl"
+                    || assets::answer_path(recordings.dir(), answer).is_some_and(|f| f.exists())
+            });
+            return Some(Some(match answer {
+                Some(answer) => exit_success(id, answer),
+                None => exit_die(id, "The machine is asleep"),
+            }));
+        }
+        let items = match tag {
+            "orchestration.subscribeShell" => {
+                let synchronized = json!({"kind": "synchronized"});
+                let capture = recordings.capture()?;
+                let cursor = payload["afterSequence"].as_u64();
+                if capture.is_caught_up(cursor, payload["eventLogId"].as_str()) {
+                    vec![synchronized]
+                } else {
+                    let snapshot = json!({"kind": "snapshot", "snapshot": capture.shell});
+                    vec![snapshot, synchronized]
+                }
+            }
+            "orchestration.subscribeThread" => self.recorded_thread(payload)?,
+            _ if classify::recorded_stream(tag).is_some() => {
+                recordings.with(|r| r.cache.stream(&key, now))?
+            }
+            _ if classify::recorded_unary(tag, payload) => {
+                let any_epoch = classify::serves_last_seen(tag, payload);
+                let answer = recordings.with(|r| r.cache.unary(&key, any_epoch, now))?;
+                self.behind = true;
+                return Some(Some(exit_success(id, answer)));
+            }
+            _ => return None,
         };
-        self.forwarded.insert(id_key(&request["id"]), forwarded);
+        self.open_parked(id);
+        Some((!items.is_empty()).then(|| chunk(id, items)))
+    }
+
+    /// The chat as captured. `None`: it is not stored in a form this client reads.
+    fn recorded_thread(&self, payload: &Value) -> Option<Vec<Value>> {
+        let thread = payload["threadId"].as_str()?;
+        let capture = self.m.recordings.capture()?;
+        let cursor = payload["afterSequence"].as_u64();
+        let mut items = Vec::new();
+        if !capture.has_thread(thread, cursor, payload["eventLogId"].as_str()) {
+            let flags = ThreadFlags::from_payload(payload)?;
+            let sequence = *capture.manifest.per_thread_sequences.get(thread)?;
+            let stored = threads::read(self.m.recordings.dir(), thread, sequence, flags)?;
+            let mut snapshot: Value = serde_json::from_slice(&stored).ok()?;
+            snapshot
+                .as_object_mut()?
+                .insert("kind".into(), "snapshot".into());
+            items.push(snapshot);
+        }
+        if payload["requestCompletionMarker"] == true {
+            items.push(json!({"kind": "synchronized"}));
+        }
+        Some(items)
+    }
+
+    fn open_parked(&mut self, id: &Value) {
+        self.parked.insert(id_key(id));
+        self.behind = true;
+    }
+
+    /// Sends it to the machine, or gives it back if the machine is not live any more.
+    fn forward(&mut self, request: Value) -> Option<Value> {
+        let (tag, payload) = (tag(&request), &request["payload"]);
+        let mut action = None;
+        if classify::keeps_tunnel_open(tag, payload) {
+            action = self.m.begin_action();
+            if action.is_none() {
+                return Some(request);
+            }
+            // Opening a terminal counts; it staying open does not.
+            action = action.filter(|_| !is_subscription(&request));
+        }
+        let encoding =
+            ThreadFlags::from_payload(payload).filter(|_| tag == "orchestration.subscribeThread");
+        let epoch = self.m.recordings.with(|recorded| {
+            if let Some(encoding) = encoding {
+                recorded.cache.thread_encoding = encoding;
+            }
+            recorded.cache.epoch
+        });
         self.send_up(&request);
+        let forwarded = Forwarded {
+            key: request_key(tag, payload),
+            epoch,
+            started: false,
+            _action: action,
+            request,
+        };
+        let id = id_key(&forwarded.request["id"]);
+        self.forwarded.insert(id, forwarded);
+        None
     }
 
     /// Reaches the T3 server off this socket's loop, waking the machine first if `wake`.
     fn connect(&mut self, wake: bool) {
-        self.phase = if wake {
-            Phase::Waking
-        } else {
-            Phase::Connecting
-        };
+        self.reaching = true;
         let (m, target, tx) = (self.m.clone(), self.target.clone(), self.tx.clone());
         tokio::spawn(async move {
             let _ = tx.send(Internal::Reached(reach(&m, &target, wake).await));
         });
     }
 
+    /// Reaches the machine for a person, once an attempt under way that may not wake it has ended.
+    fn reach_awake(&mut self) {
+        if self.reaching {
+            self.wake_next = true;
+        } else {
+            self.connect(true);
+        }
+    }
+
     /// Connects once the machine runs again, whoever woke it.
     fn look(&mut self) {
-        let running = self.m.power_state() == Some(PowerState::Running);
-        let woke = running && !self.was_running;
-        self.was_running = running;
-        if woke || running && self.looked_at.elapsed() >= LOOK_AGAIN {
+        let gate = &self.m.gate;
+        let may_run = !gate.is_resting() && self.m.power_state() == Some(PowerState::Running);
+        if gate.is_live() || may_run && self.looked_at.elapsed() >= LOOK_AGAIN {
             self.connect(false);
         }
     }
 
+    /// The proxy went live or stopped being it, or the machine was woken elsewhere. An attempt to
+    /// reach it sees that for itself.
+    async fn on_phase(&mut self) -> Step {
+        let gate = &self.m.gate;
+        if self.reaching {
+            return Ok(None);
+        }
+        if self.phase == Phase::Live {
+            if !gate.is_live() {
+                self.park().await?;
+            }
+        } else if gate.is_live()
+            || gate.phase() == ProxyPhase::CachedWhileRunning && !gate.is_resting()
+        {
+            self.connect(false);
+        }
+        Ok(None)
+    }
+
+    /// Goes on without the machine: what the client is subscribed to stays open.
+    async fn park(&mut self) -> Result<()> {
+        self.up = None;
+        self.phase = Phase::Cached;
+        self.looked_at = Instant::now();
+        self.closes_at = None;
+        self.behind = true;
+        for (id, forwarded) in std::mem::take(&mut self.forwarded) {
+            if is_subscription(&forwarded.request) && forwarded.started {
+                self.parked.insert(id);
+            } else if is_user_action(&forwarded.request) {
+                // It may have been carried out.
+                self.fail_lost(&forwarded.request).await?;
+            } else {
+                self.on_cached(forwarded.request).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn on_internal(&mut self, event: Internal) -> Step {
         match event {
-            Internal::Reached(Ok((endpoint, socket))) => {
-                self.attach(endpoint, *socket);
-                self.phase = Phase::Live;
-                for request in std::mem::take(&mut self.held) {
-                    self.forward(request);
+            Internal::Reached(reached) => {
+                self.reaching = false;
+                let wake = std::mem::take(&mut self.wake_next);
+                match reached {
+                    Ok(_) if !self.m.gate.is_live() => self.go_cached(wake).await?,
+                    Ok((endpoint, socket)) => return self.go_live(endpoint, *socket).await,
+                    Err(Unreachable::Asleep) => self.go_cached(wake).await?,
+                    Err(e) => {
+                        tracing::warn!("{}: {e}", self.m.vm_id);
+                        self.fail_held_calls(&e.to_string()).await?;
+                        let has_capture = self.m.recordings.with(|r| r.capture.is_some());
+                        if matches!(e, Unreachable::Failed(_)) && !has_capture {
+                            return Ok(Some("machine unreachable"));
+                        }
+                        self.go_cached(false).await?;
+                    }
                 }
             }
-            Internal::Reached(Err(Unreachable::Asleep)) => {
-                self.fall_asleep();
-                for request in std::mem::take(&mut self.held) {
-                    self.on_asleep(request).await?;
+            Internal::Up(text) => return self.on_up(&text).await,
+            Internal::UpstreamLost(connection) if connection == self.connection => {
+                if self.phase == Phase::Live && !self.m.gate.is_live() {
+                    self.park().await?;
+                } else if self.phase == Phase::Live {
+                    self.fail_calls().await?;
+                    return Ok(Some("machine connection lost"));
                 }
             }
-            Internal::Reached(Err(e @ Unreachable::WakeFailed(_))) => {
-                tracing::warn!("{}: {e}", self.m.vm_id);
-                self.fail_held_actions(&e.to_string()).await?;
-                self.fall_asleep();
+            Internal::UpstreamLost(_) => {}
+        }
+        Ok(None)
+    }
+
+    /// The machine was not reached: what waited to see is answered as recorded.
+    async fn go_cached(&mut self, wake: bool) -> Result<()> {
+        let waited = self.phase == Phase::Connecting;
+        self.phase = Phase::Cached;
+        self.looked_at = Instant::now();
+        if waited {
+            for request in std::mem::take(&mut self.held) {
+                self.on_cached(request).await?;
             }
-            Internal::Reached(Err(e @ Unreachable::Failed(_))) => {
-                tracing::warn!("{}: {e}", self.m.vm_id);
-                self.fail_held_actions(&e.to_string()).await?;
-                return Ok(Some("machine unreachable"));
+        }
+        if wake {
+            self.reach_awake();
+        }
+        Ok(())
+    }
+
+    async fn go_live(&mut self, endpoint: TunnelEndpoint, socket: Upstream) -> Step {
+        let mut held = std::mem::take(&mut self.held);
+        if self.behind {
+            // T3 Code opens its streams again when it reconnects, so only calls are worth sending.
+            held.retain(|request| !is_subscription(request));
+            if held.is_empty() {
+                return Ok(Some(BACK));
             }
-            Internal::Up(text) => self.on_up(&text).await?,
-            Internal::UpstreamLost => {
-                self.fail_calls().await?;
-                return Ok(Some("machine connection lost"));
+            self.closes_at = Some(Instant::now() + FINISH);
+        }
+        self.attach(endpoint, socket);
+        self.phase = Phase::Live;
+        let mut held = held.into_iter();
+        while let Some(request) = held.next() {
+            if let Some(request) = self.forward(request) {
+                self.park().await?;
+                self.on_cached(request).await?;
+                for request in held {
+                    self.on_cached(request).await?;
+                }
+                break;
             }
         }
         Ok(None)
     }
 
-    fn fall_asleep(&mut self) {
-        self.phase = Phase::Asleep;
-        self.was_running = self.m.power_state() == Some(PowerState::Running);
-        self.looked_at = Instant::now();
-    }
-
-    /// What a person asked for fails out loud; the rest goes on waiting.
-    async fn fail_held_actions(&mut self, why: &str) -> Result<()> {
-        let (actions, held) = std::mem::take(&mut self.held)
-            .into_iter()
-            .partition(is_user_action);
+    /// What a person waits for fails out loud; the rest goes on waiting. Subscriptions too: T3
+    /// Code would open a failed one again, and with it wake the machine again.
+    async fn fail_held_calls(&mut self, why: &str) -> Result<()> {
+        let fails = |request: &Value| {
+            is_user_action(request) || needs_machine(request) && !is_subscription(request)
+        };
+        let (calls, held): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.held).into_iter().partition(fails);
         self.held = held;
-        let actions: Vec<Value> = actions;
-        for request in actions {
+        for request in calls {
             self.send(&exit_die(&request["id"], why)).await?;
         }
         Ok(())
@@ -315,44 +605,111 @@ impl Session {
     /// Fails the calls still in flight. Subscriptions are left for T3 Code to open again.
     async fn fail_calls(&mut self) -> Result<()> {
         for (_, call) in std::mem::take(&mut self.forwarded) {
-            if !classify::is_subscription(&call.tag) {
-                let lost = exit_die(&call.id, "The connection to the machine was lost");
-                self.send(&lost).await?;
+            if !is_subscription(&call.request) {
+                self.fail_lost(&call.request).await?;
             }
         }
         Ok(())
     }
 
+    async fn fail_lost(&mut self, request: &Value) -> Result<()> {
+        let lost = "The connection to the machine was lost";
+        self.send(&exit_die(&request["id"], lost)).await
+    }
+
     fn attach(&mut self, endpoint: TunnelEndpoint, socket: Upstream) {
         let (up, from_client) = mpsc::unbounded_channel();
         self.up = Some(up);
+        self.connection += 1;
+        let connection = self.connection;
         let (m, tx) = (self.m.clone(), self.tx.clone());
         tokio::spawn(async move {
             if pump(socket, from_client, &tx).await == Lost::Silent {
                 m.drop_silent_tunnel(endpoint).await;
             }
-            let _ = tx.send(Internal::UpstreamLost);
+            let _ = tx.send(Internal::UpstreamLost(connection));
         });
     }
 
-    async fn on_up(&mut self, text: &str) -> Result<()> {
+    async fn on_up(&mut self, text: &str) -> Step {
         for mut msg in messages(text)? {
+            let id = id_key(&msg["requestId"]);
             match msg["_tag"].as_str().unwrap_or_default() {
                 "Chunk" => {
-                    let items = msg.get_mut("values").and_then(Value::as_array_mut);
-                    items.into_iter().flatten().for_each(strip_direct_endpoints);
+                    let Some(forwarded) = self.forwarded.get_mut(&id) else {
+                        continue;
+                    };
+                    let first = !std::mem::replace(&mut forwarded.started, true);
+                    if let Some(items) = msg.get_mut("values").and_then(Value::as_array_mut) {
+                        items.iter_mut().for_each(strip_direct_endpoints);
+                        self.m.record_chunk(&forwarded.request, items, first);
+                    }
                 }
                 "Exit" => {
-                    self.forwarded.remove(&id_key(&msg["requestId"]));
+                    // Answered already, as recorded.
+                    let Some(forwarded) = self.forwarded.remove(&id) else {
+                        continue;
+                    };
+                    let succeeded = msg["exit"]["_tag"] == "Success";
                     if let Some(value) = msg["exit"].get_mut("value") {
                         strip_direct_endpoints(value);
+                        if succeeded {
+                            let (key, epoch) = (&forwarded.key, forwarded.epoch);
+                            self.m.record_answer(&forwarded.request, key, epoch, value);
+                        }
                     }
                 }
                 _ => {}
             }
             self.send(&msg).await?;
         }
-        Ok(())
+        let calls_wait = || {
+            let mut forwarded = self.forwarded.values();
+            forwarded.any(|call| !is_subscription(&call.request))
+        };
+        Ok((self.closes_at.is_some() && !calls_wait()).then_some(BACK))
+    }
+}
+
+impl ProxyMachine {
+    /// Records what a live stream sent.
+    fn record_chunk(&self, request: &Value, items: &[Value], first: bool) {
+        let (tag, payload) = (tag(request), &request["payload"]);
+        match tag {
+            "orchestration.subscribeShell" => self.turns.lock().unwrap().observe(items),
+            "orchestration.subscribeThread" => {
+                if let Some(thread) = payload["threadId"].as_str() {
+                    self.recordings.with(|r| r.cache.see_thread(thread, items));
+                }
+            }
+            _ if classify::recorded_stream(tag).is_some() => {
+                let (key, now) = (request_key(tag, payload), self.clock().now());
+                self.recordings
+                    .with(|r| r.cache.record_stream(&key, items, first, now));
+            }
+            _ => {}
+        }
+    }
+
+    /// Records what a call returned.
+    fn record_answer(&self, request: &Value, key: &str, epoch: u64, value: &Value) {
+        let tag = tag(request);
+        if !classify::recorded_unary(tag, &request["payload"]) {
+            return;
+        }
+        let now = self.clock().now();
+        self.recordings.with(|recorded| {
+            let cache = &mut recorded.cache;
+            if tag == "server.refreshProviders" {
+                cache.fold_providers(&value["providers"]);
+            }
+            if tag == "assets.createUrl"
+                && let Some(earlier) = cache.answer(key)
+            {
+                assets::carry(self.recordings.dir(), earlier, value);
+            }
+            cache.record_unary(key, epoch, value, now);
+        });
     }
 }
 

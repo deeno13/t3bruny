@@ -2,25 +2,37 @@
 //! on its permanent port. Adapted from t3boat (see NOTICE).
 //!
 //! It pairs with T3 Code itself and relays everything else to the T3 server on the machine, which
-//! it reaches through the `Transport` with a token of its own.
+//! it reaches through the `Transport` with a token of its own. While the machine is Paused, or its
+//! tunnel closed for lack of use, what was recorded answers instead (ADR-0006).
 
+pub mod assets;
 pub mod auth;
+pub mod cache;
+pub mod capture;
 pub mod classify;
 pub mod machine;
 pub mod manager;
 pub mod media;
+pub mod phase;
+pub mod queue;
 pub mod session;
+pub mod threads;
+pub mod turns;
 pub mod upstream;
 
+pub use cache::CaptureManifest;
+pub use capture::DEFAULT_IDLE_TEARDOWN_MINUTES;
 pub use machine::{ProxyContext, ProxyMachine, Unreachable};
 pub use manager::ProxyManager;
+pub use phase::ProxyPhase;
 
+use crate::store::write_private;
 use anyhow::{Context, Result};
 use auth::TicketUse;
 use axum::body::Body;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{Path, Query, RawQuery, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
@@ -34,6 +46,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
+use threads::ThreadFlags;
 use tokio::task::JoinHandle;
 use upstream::Server;
 
@@ -57,6 +70,15 @@ pub async fn serve(machine: Arc<ProxyMachine>, port: u16) -> Result<(u16, JoinHa
         .await
         .with_context(|| format!("could not listen on 127.0.0.1:{port}"))?;
     let port = listener.local_addr()?.port();
+    tokio::spawn({
+        let (stopped, machine) = (machine.stopped(), machine.clone());
+        async move {
+            tokio::select! {
+                () = capture::supervise(machine) => {}
+                () = stopped => {}
+            }
+        }
+    });
     let stopped = machine.stopped();
     let server = axum::serve(listener, router(machine)).with_graceful_shutdown(stopped);
     let task = tokio::spawn(async move {
@@ -79,6 +101,14 @@ fn router(machine: Arc<ProxyMachine>) -> Router {
         .route("/api/preview/tunnel", get(media::tunnel))
         .route("/ws/voice", get(media::voice))
         .route("/api/observability/v1/traces", post(traces))
+        .route("/api/orchestration/shell", get(shell_snapshot))
+        .route(
+            "/api/orchestration/threads/{thread}/bounded",
+            get(thread_snapshot),
+        )
+        .route("/mcp", any(mcp))
+        .route("/mcp/{*path}", any(mcp))
+        .route("/oauth/mcp/{*path}", any(mcp))
         .fallback(fallback)
         .layer(middleware::from_fn(cors))
         .layer(middleware::from_fn(local_host_only))
@@ -280,7 +310,7 @@ const HOP_BY_HOP: &[&str] = &[
 ];
 
 /// Routes whose URL carries its own one-time token instead of a bearer header.
-const URL_TOKEN_ROUTES: &[&str] = &["/api/assets/", "/api/attachments/upload/"];
+const URL_TOKEN_ROUTES: &[&str] = &[assets::ROUTE, "/api/attachments/upload/"];
 
 fn query_param(query: &str, name: &str) -> Option<String> {
     url::form_urlencoded::parse(query.as_bytes())
@@ -306,10 +336,99 @@ fn target(uri: &Uri) -> String {
 struct Relay {
     /// Path and query there.
     target: String,
-    /// Whether it carries the proxy's token. The caller's own never goes on.
-    authorized: bool,
+    credential: Credential,
     /// Whether it may wake a Paused machine. If not, it is answered 503 meanwhile.
     wake: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Credential {
+    /// The proxy's token, for a caller with a token of this proxy, which never goes on.
+    Proxy,
+    /// The caller's own, which the machine's server issued.
+    Caller,
+    /// None: the URL has it.
+    Url,
+}
+
+/// The HTTP shell snapshot T3 Code starts with: as captured unless the machine is live.
+async fn shell_snapshot(
+    State(m): M,
+    Query(query): Query<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    if !m.is_client(req.headers()) {
+        return unauthorized();
+    }
+    let asleep = match m.server(false).await {
+        Ok(_) => {
+            let (parts, body) = req.into_parts();
+            return forward(m, parts, body).await;
+        }
+        Err(asleep) => asleep,
+    };
+    let Some(capture) = m.recordings.capture() else {
+        return asleep.into_response();
+    };
+    let cursor = query.get("resumeFrom").and_then(|v| v.parse().ok());
+    if capture.is_caught_up(cursor, query.get("eventLogId").map(String::as_str)) {
+        return Json(json!({"resumable": true})).into_response();
+    }
+    Json(capture.shell).into_response()
+}
+
+/// The HTTP snapshot T3 Code opens a chat with: as stored unless the machine is live. A chat that
+/// is not stored was opened by a person, so the machine wakes for it.
+async fn thread_snapshot(
+    State(m): M,
+    Path(thread): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    if !m.is_client(req.headers()) {
+        return unauthorized();
+    }
+    let flags = ThreadFlags::from_query(&query);
+    let reached = m.server(false).await;
+    if let Err(asleep) = reached {
+        let Some(capture) = m.recordings.capture() else {
+            return asleep.into_response();
+        };
+        let sequence = capture.manifest.per_thread_sequences.get(&thread);
+        let stored = sequence
+            .and_then(|sequence| threads::read(m.recordings.dir(), &thread, *sequence, flags));
+        if let Some(stored) = stored {
+            return ([(header::CONTENT_TYPE, "application/json")], stored).into_response();
+        }
+    }
+    m.recordings.with(|recorded| {
+        recorded.cache.thread_encoding = flags;
+        // The next Capture stores it, however old it is.
+        recorded.cache.seen_sequences.entry(thread).or_default();
+    });
+    let (parts, body) = req.into_parts();
+    let route = Relay {
+        target: target(&parts.uri),
+        credential: Credential::Proxy,
+        wake: true,
+    };
+    relay(&m, parts, body, route).await
+}
+
+/// T3's MCP server and its sign-in, which check the caller's own credentials. Agents elsewhere call
+/// it, not the person at this computer, so it does not wake the machine: 503 until it is live, as a
+/// refusal would have them drop the connection for good.
+async fn mcp(State(m): M, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    if m.is_client(&parts.headers) {
+        return forward(m, parts, body).await;
+    }
+    let route = Relay {
+        target: target(&parts.uri),
+        credential: Credential::Caller,
+        wake: false,
+    };
+    relay(&m, parts, body, route).await
 }
 
 /// Everything without a route of its own. Its sockets are whatever T3 adds: one T3 Code opens on
@@ -330,7 +449,9 @@ async fn fallback(
 }
 
 /// Plain requests go to the machine with the proxy's token. Reads never wake it. Neither do
-/// URL-token requests without a bearer, which may come from any web page.
+/// URL-token requests without a bearer, which may come from any web page. The images T3 Code was
+/// given a URL for are kept as they pass, and answered from what was kept while the machine is not
+/// live.
 async fn forward(m: Arc<ProxyMachine>, parts: Parts, body: Body) -> Response {
     let authorized = m.is_client(&parts.headers);
     let url_token = URL_TOKEN_ROUTES
@@ -340,12 +461,38 @@ async fn forward(m: Arc<ProxyMachine>, parts: Parts, body: Body) -> Response {
     if !authorized && !anonymous {
         return unauthorized();
     }
+    let asset = (parts.method == Method::GET && parts.uri.path().starts_with(assets::ROUTE))
+        .then(|| assets::path(m.recordings.dir(), parts.uri.path()));
+    if !m.gate.is_live()
+        && let Some(kept) = asset.as_deref().and_then(assets::read)
+    {
+        return kept;
+    }
     let route = Relay {
         target: target(&parts.uri),
-        authorized,
+        credential: if authorized {
+            Credential::Proxy
+        } else {
+            Credential::Url
+        },
         wake: authorized && !is_read(&parts.method),
     };
-    relay(&m, parts, body, route).await
+    let answer = relay(&m, parts, body, route).await;
+    match asset {
+        // Part of it (206) is not the asset.
+        Some(file) if answer.status() == StatusCode::OK => assets::keep(answer, move |bytes| {
+            let stored = m.recordings.with(|recorded| {
+                if assets::is_recorded(m.recordings.dir(), &recorded.cache, &file) {
+                    write_private(&file, bytes)?;
+                }
+                anyhow::Ok(())
+            });
+            if let Err(e) = stored {
+                tracing::warn!("could not keep an image of {}: {e:#}", m.vm_id);
+            }
+        }),
+        _ => answer,
+    }
 }
 
 fn is_read(method: &Method) -> bool {
@@ -353,7 +500,7 @@ fn is_read(method: &Method) -> bool {
 }
 
 /// Sends the request to the machine's server and streams its answer back, unbuffered.
-async fn relay(m: &ProxyMachine, parts: Parts, body: Body, route: Relay) -> Response {
+async fn relay(m: &Arc<ProxyMachine>, parts: Parts, body: Body, route: Relay) -> Response {
     let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
@@ -365,8 +512,14 @@ async fn relay(m: &ProxyMachine, parts: Parts, body: Body, route: Relay) -> Resp
                 request = request.header(name, value);
             }
         }
-        if route.authorized {
-            request = request.header(header::AUTHORIZATION, server.bearer()?);
+        match (route.credential, parts.headers.get(header::AUTHORIZATION)) {
+            (Credential::Proxy, _) => {
+                request = request.header(header::AUTHORIZATION, server.bearer()?);
+            }
+            (Credential::Caller, Some(own)) => {
+                request = request.header(header::AUTHORIZATION, own);
+            }
+            _ => {}
         }
         // Its URL may hold a token.
         Ok(request.send().await.map_err(reqwest::Error::without_url)?)
@@ -375,10 +528,13 @@ async fn relay(m: &ProxyMachine, parts: Parts, body: Body, route: Relay) -> Resp
         e.downcast_ref()
             .is_some_and(|e: &reqwest::Error| e.is_connect())
     };
-    let mut answer = match m.server(route.wake).await {
-        Ok(server) => send(server).await,
+    let server = match m.server(route.wake).await {
+        Ok(server) => server,
         Err(e) => return e.into_response(),
     };
+    let acts = route.credential == Credential::Proxy && !is_read(&parts.method);
+    let _action = acts.then(|| m.begin_action());
+    let mut answer = send(server).await;
     // The tunnel has just closed: nothing reached the machine, so once more through a new one.
     if answer.as_ref().is_err_and(unsent) {
         answer = match m.server(route.wake).await {

@@ -6,6 +6,7 @@ export const DEFAULT_SETTINGS: Settings = {
   launchAtLogin: false,
   planTier: "auto",
   idleNudgeMinutes: 15,
+  idleTeardownMinutes: 3,
   billing: {
     hourlyRatesUsd: {
       "tiny-2g": 0.018,
