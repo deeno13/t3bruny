@@ -3,6 +3,7 @@ pub mod bruny;
 pub mod clock;
 mod commands;
 pub mod contracts;
+pub mod cost;
 pub mod events;
 pub mod fleet;
 pub mod lifecycle;
@@ -12,6 +13,7 @@ pub mod port_links;
 pub mod process;
 pub mod reaper;
 pub mod store;
+pub mod telemetry;
 pub mod transport;
 mod tray;
 

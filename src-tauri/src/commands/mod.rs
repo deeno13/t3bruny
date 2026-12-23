@@ -6,6 +6,7 @@ mod lifecycle;
 mod port_links;
 mod settings;
 mod setup;
+mod telemetry;
 
 pub use settings::apply_launch_at_login;
 
@@ -40,5 +41,9 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         lifecycle::foreign_leases,
         lifecycle::set_delete_lock,
         lifecycle::delete_machine,
+        telemetry::get_vm_metrics,
+        telemetry::watch_vm_metrics,
+        telemetry::get_activity,
+        telemetry::get_billing_summary,
     ]
 }

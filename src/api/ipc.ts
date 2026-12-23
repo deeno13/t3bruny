@@ -7,10 +7,12 @@ const GET = {
   setup: "get_setup",
   fleet: "get_fleet",
   settings: "get_settings",
+  billing: "get_billing_summary",
+  telemetry: "get_vm_metrics",
 } as const;
 
 export const ipc: Bridge = {
-  get: (topic) => invoke(GET[topic]),
+  get: (topic) => (topic === "telemetry" ? Promise.resolve(null as never) : invoke(GET[topic])),
   subscribe(topic, listener) {
     const unlisten = listen(topic, (event) => listener(event.payload as Parameters<typeof listener>[0]));
     return () => void unlisten.then((stop) => stop());
@@ -34,4 +36,6 @@ export const ipc: Bridge = {
   foreignLeases: () => invoke("foreign_leases"),
   setDeleteLock: (vmId, locked, confirmed) => invoke("set_delete_lock", { vmId, locked, confirmed }),
   deleteMachine: (vmId, confirmed) => invoke("delete_machine", { vmId, confirmed }),
+  watchVmMetrics: (vmId) => invoke("watch_vm_metrics", { vmId }),
+  getActivity: (vmId = null, limit = 30) => invoke("get_activity", { vmId, limit }),
 };

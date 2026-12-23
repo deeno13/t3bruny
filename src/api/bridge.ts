@@ -1,7 +1,10 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import type {
+  ActivityItem,
+  BillingSummary,
   Fleet,
   ForeignLease,
+  MetricsSnapshot,
   PauseAllSummary,
   PauseOutcome,
   PortLink,
@@ -14,6 +17,8 @@ export interface Topics {
   setup: Setup;
   fleet: Fleet;
   settings: Settings;
+  billing: BillingSummary;
+  telemetry: MetricsSnapshot | null;
 }
 
 /** Everything the UI asks of the backend: `ipc.ts` in the app, `mock.ts` in tests and a browser. */
@@ -40,6 +45,8 @@ export interface Bridge {
   foreignLeases(): Promise<ForeignLease[]>;
   setDeleteLock(vmId: string, locked: boolean, confirmed: boolean): Promise<void>;
   deleteMachine(vmId: string, confirmed: boolean): Promise<void>;
+  watchVmMetrics(vmId: string | null): Promise<MetricsSnapshot | null>;
+  getActivity(vmId?: string | null, limit?: number): Promise<ActivityItem[]>;
 }
 
 const BridgeContext = createContext<Bridge | null>(null);

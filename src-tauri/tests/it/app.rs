@@ -186,3 +186,85 @@ async fn polls_politely_and_only_ever_reads() {
             .all(|r| r == "GET /v1/vms" || r == "GET /v1/events")
     );
 }
+
+#[tokio::test]
+async fn metrics_poll_stops_when_hidden_and_activity_shares_events_poller() {
+    let desktop = Desktop::new().await;
+    let (app, bruny) = (&desktop.app, &desktop.bruny);
+    desktop.install_cli();
+    desktop.save_key(KEY);
+    bruny.on(
+        "/v1/vms",
+        200,
+        page(vec![vm("vm-1", "worker-01", "running")], None),
+    );
+    bruny.on(
+        "/v1/events",
+        200,
+        page(
+            vec![json!({
+                "id": "ev-1",
+                "action": "vm.start.succeeded",
+                "actor_type": "user",
+                "target_type": "vm",
+                "target_id": "vm-1",
+                "created_at": "1969-12-31T23:00:00Z",
+                "metadata": { "name": "worker-01" }
+            })],
+            None,
+        ),
+    );
+    bruny.on(
+        "/v1/vms/vm-1/metrics",
+        200,
+        json!({
+            "cpu": [{ "v": 20.0 }],
+            "ram": [{ "v": 50.0 }],
+            "disk": [{ "v": 30.0 }]
+        }),
+    );
+
+    let metrics_polls = |n| move || bruny.count("GET /v1/vms/vm-1/metrics") == n;
+    let settle = || tokio::time::sleep(Duration::from_millis(100));
+    tokio::spawn(app.clone().run());
+    until("initial fleet poll", || bruny.count("GET /v1/vms") >= 1).await;
+    until("initial events poll", || bruny.count("GET /v1/events") >= 1).await;
+
+    // Selecting a VM while popover is hidden must NOT poll metrics.
+    app.watch_vm_metrics(Some("vm-1".into()));
+    desktop.clock.advance(Duration::from_secs(120));
+    settle().await;
+    assert_eq!(bruny.count("GET /v1/vms/vm-1/metrics"), 0);
+
+    // Opening the popover triggers an immediate metrics poll, then every 60s.
+    app.set_popover_open(true);
+    until("first metrics poll", metrics_polls(1)).await;
+    assert_eq!(
+        app.get_vm_metrics("vm-1").unwrap().metrics.cpu[0].value,
+        20.0
+    );
+
+    desktop.clock.advance(Duration::from_secs(59));
+    settle().await;
+    assert!(metrics_polls(1)(), "not before 60s");
+    desktop.clock.advance(Duration::from_secs(1));
+    until("second metrics poll", metrics_polls(2)).await;
+
+    // Hiding the popover immediately stops metrics polling.
+    app.set_popover_open(false);
+    settle().await;
+    desktop.clock.advance(Duration::from_secs(300));
+    settle().await;
+    assert!(metrics_polls(2)(), "must not poll metrics while hidden");
+
+    // Activity Feed and billing reuse the shared EventsHub without extra /v1/events requests.
+    let events_before = bruny.count("GET /v1/events");
+    let activity = app.activity(Some("vm-1"), 10);
+    assert_eq!(activity.len(), 1);
+    assert_eq!(activity[0].summary, "vm.start.succeeded · worker-01");
+    let summary = app.billing_summary();
+    assert_eq!(summary.quota.active_vms, 1);
+    assert_eq!(summary.quota.running_ram_gb, 8);
+    assert!(summary.estimate.month_usd > 0.0);
+    assert_eq!(bruny.count("GET /v1/events"), events_before);
+}

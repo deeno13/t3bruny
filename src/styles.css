@@ -565,3 +565,162 @@ dialog::backdrop {
   background: var(--danger);
   color: #fff;
 }
+
+.summary-strip {
+  display: grid;
+  gap: 6px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+}
+
+.summary-spend,
+.summary-quota {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.summary-value {
+  font-variant-numeric: tabular-nums;
+}
+
+.summary-link {
+  font-size: 11.5px;
+}
+
+.quota-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.quota-meter {
+  width: 44px;
+  height: 5px;
+  accent-color: var(--accent);
+}
+
+.quota-meter.full {
+  accent-color: var(--danger);
+}
+
+.panel {
+  padding: 10px 16px 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.panel-meta,
+.panel-empty,
+.activity-time {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.spark-grid {
+  display: grid;
+  gap: 6px;
+}
+
+.spark-row {
+  display: grid;
+  grid-template-columns: 34px 1fr 34px;
+  align-items: center;
+  gap: 8px;
+}
+
+.spark-label {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.sparkline {
+  width: 100%;
+  height: 22px;
+  border-radius: 4px;
+  background: var(--hover);
+}
+
+.sparkline polyline {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.75;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.spark-value {
+  text-align: end;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.activity-list {
+  display: grid;
+  gap: 6px;
+  padding: 0;
+  list-style: none;
+}
+
+.activity-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.activity-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 30px;
+  font-size: 12px;
+}
+
+.setting-row select,
+.setting-row input[type="number"] {
+  width: 84px;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--field);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}
+
+.setting-row select {
+  text-align: start;
+}
+
+.setting-row input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+.rates-group {
+  display: grid;
+  gap: 2px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}

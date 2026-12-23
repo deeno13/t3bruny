@@ -107,7 +107,7 @@ describe("settings", () => {
     const launch = await screen.findByLabelText<HTMLInputElement>("Launch at login");
     await userEvent.click(launch);
     expect(launch.checked).toBe(true);
-    expect(await bridge.get("settings")).toEqual({ launchAtLogin: true });
+    expect(await bridge.get("settings")).toMatchObject({ launchAtLogin: true });
 
     bridge.updateSettings = () => Promise.reject("not allowed");
     await userEvent.click(launch);

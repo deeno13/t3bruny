@@ -12,10 +12,56 @@ use std::sync::Mutex;
 /// Proxy ports. Below 49152, where macOS and Windows start handing out ephemeral ports.
 const PORTS: std::ops::RangeInclusive<u16> = 42700..=49151;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Currency {
+    #[default]
+    Usd,
+    Myr,
+}
+
+/// Editable hourly rates, currency conversion, and Trial quota caps.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BillingSettings {
+    /// Editable hourly USD rates per Bruny plan name (e.g. `small-4g` -> `0.033`).
+    pub hourly_rates_usd: BTreeMap<String, f64>,
+    /// Fallback hourly USD rate when a plan is missing from `hourly_rates_usd`.
+    pub fallback_hourly_rate_usd: f64,
+    pub currency: Currency,
+    /// Editable USD -> MYR exchange rate.
+    pub usd_to_myr: f64,
+    /// Whether to display the Trial quota gauge in the popover header.
+    pub show_quota_gauge: bool,
+    pub max_vms: u32,
+    pub max_running_ram_gb: u32,
+}
+
+impl Default for BillingSettings {
+    fn default() -> Self {
+        let hourly_rates_usd = BTreeMap::from([
+            ("tiny-2g".to_owned(), 0.018),
+            ("small-4g".to_owned(), 0.033),
+            ("medium-8g".to_owned(), 0.072),
+            ("large-16g".to_owned(), 0.168),
+        ]);
+        Self {
+            hourly_rates_usd,
+            fallback_hourly_rate_usd: 0.072,
+            currency: Currency::Usd,
+            usd_to_myr: 4.45,
+            show_quota_gauge: true,
+            max_vms: 3,
+            max_running_ram_gb: 16,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub launch_at_login: bool,
+    pub billing: BillingSettings,
 }
 
 /// A T3-Managed Machine. Every other machine on the account is a Plain VM.

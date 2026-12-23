@@ -124,6 +124,23 @@ pub struct BrunyEvent {
     pub metadata: serde_json::Value,
 }
 
+/// One timestamped utilization sample (percentage `0..=100` when available).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricPoint {
+    pub timestamp: Option<DateTime<Utc>>,
+    pub value: f64,
+}
+
+/// 15-minute VM utilization telemetry from `GET /v1/vms/{id}/metrics`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmMetrics {
+    pub cpu: Vec<MetricPoint>,
+    pub ram: Vec<MetricPoint>,
+    pub disk: Vec<MetricPoint>,
+}
+
 /// A page of a list; `next_cursor` asks for the one after it.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Page<T> {
@@ -173,6 +190,15 @@ impl BrunyRestClient {
         self.page("events", cursor).await
     }
 
+    /// 15-minute CPU, RAM, and Disk telemetry for one machine. Never wakes it.
+    pub async fn get_vm_metrics(&self, vm_id: &str) -> Result<VmMetrics, BrunyApiError> {
+        let encoded = urlencoding::encode(vm_id);
+        let value: serde_json::Value = self
+            .send(self.get(&format!("vms/{encoded}/metrics")))
+            .await?;
+        Ok(parse_vm_metrics(&value))
+    }
+
     async fn page<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -214,5 +240,157 @@ impl BrunyRestClient {
             StatusCode::TOO_MANY_REQUESTS => Err(BrunyApiError::RateLimited { retry_after }),
             _ => Err(BrunyApiError::Status { status, body }),
         }
+    }
+}
+
+/// Parses `GET /v1/vms/{id}/metrics` resiliently across series-map and sample-array shapes.
+fn parse_vm_metrics(value: &serde_json::Value) -> VmMetrics {
+    let root = value
+        .get("metrics")
+        .or_else(|| value.get("series"))
+        .unwrap_or(value);
+
+    // Shape 1: `{ "cpu": [...], "memory"|"ram": [...], "disk": [...] }`
+    if let Some(obj) = root.as_object() {
+        let cpu = parse_series(obj.get("cpu").or_else(|| obj.get("cpu_percent")));
+        let ram = parse_series(
+            obj.get("ram")
+                .or_else(|| obj.get("memory"))
+                .or_else(|| obj.get("mem"))
+                .or_else(|| obj.get("memory_percent")),
+        );
+        let disk = parse_series(obj.get("disk").or_else(|| obj.get("disk_percent")));
+        if !cpu.is_empty() || !ram.is_empty() || !disk.is_empty() {
+            return VmMetrics { cpu, ram, disk };
+        }
+    }
+
+    // Shape 2: array of combined samples (top-level or under `points`/`samples`/`items`/`data`).
+    let samples = root.as_array().or_else(|| {
+        ["points", "samples", "items", "data"]
+            .iter()
+            .find_map(|key| root.get(*key).and_then(serde_json::Value::as_array))
+    });
+    let mut metrics = VmMetrics::default();
+    let Some(samples) = samples else {
+        return metrics;
+    };
+    for sample in samples {
+        let Some(obj) = sample.as_object() else {
+            continue;
+        };
+        let timestamp = parse_timestamp(obj);
+        if let Some(v) = extract_percent(
+            obj.get("cpu")
+                .or_else(|| obj.get("cpu_pct"))
+                .or_else(|| obj.get("cpu_percent"))
+                .or_else(|| obj.get("cpuPercent")),
+        ) {
+            metrics.cpu.push(MetricPoint {
+                timestamp,
+                value: v,
+            });
+        }
+        if let Some(v) = extract_percent(
+            obj.get("ram")
+                .or_else(|| obj.get("ram_pct"))
+                .or_else(|| obj.get("ram_percent"))
+                .or_else(|| obj.get("memory"))
+                .or_else(|| obj.get("memory_pct"))
+                .or_else(|| obj.get("memory_percent"))
+                .or_else(|| obj.get("mem"))
+                .or_else(|| obj.get("mem_pct")),
+        ) {
+            metrics.ram.push(MetricPoint {
+                timestamp,
+                value: v,
+            });
+        }
+        if let Some(v) = extract_percent(
+            obj.get("disk")
+                .or_else(|| obj.get("disk_pct"))
+                .or_else(|| obj.get("disk_percent"))
+                .or_else(|| obj.get("diskPercent")),
+        ) {
+            metrics.disk.push(MetricPoint {
+                timestamp,
+                value: v,
+            });
+        }
+    }
+    metrics
+}
+
+fn parse_series(value: Option<&serde_json::Value>) -> Vec<MetricPoint> {
+    let Some(items) = value.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            if let Some(n) = item.as_f64().filter(|n| n.is_finite()) {
+                return Some(MetricPoint {
+                    timestamp: None,
+                    value: n,
+                });
+            }
+            let obj = item.as_object()?;
+            let val = extract_percent(
+                obj.get("value")
+                    .or_else(|| obj.get("v"))
+                    .or_else(|| obj.get("pct"))
+                    .or_else(|| obj.get("percent"))
+                    .or_else(|| obj.get("usage"))
+                    .or(Some(item)),
+            )?;
+            Some(MetricPoint {
+                timestamp: parse_timestamp(obj),
+                value: val,
+            })
+        })
+        .collect()
+}
+
+fn extract_percent(value: Option<&serde_json::Value>) -> Option<f64> {
+    let value = value?;
+    if let Some(n) = value.as_f64().filter(|n| n.is_finite()) {
+        return Some(n);
+    }
+    let obj = value.as_object()?;
+    if let Some(pct) = obj
+        .get("percent")
+        .or_else(|| obj.get("pct"))
+        .or_else(|| obj.get("usage"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|n| n.is_finite())
+    {
+        return Some(pct);
+    }
+    let used = obj.get("used").and_then(serde_json::Value::as_f64)?;
+    let total = obj.get("total").and_then(serde_json::Value::as_f64)?;
+    if used.is_finite() && total.is_finite() && total > 0.0 {
+        Some((used / total) * 100.0)
+    } else {
+        None
+    }
+}
+
+fn parse_timestamp(obj: &serde_json::Map<String, serde_json::Value>) -> Option<DateTime<Utc>> {
+    let raw = obj
+        .get("timestamp")
+        .or_else(|| obj.get("ts"))
+        .or_else(|| obj.get("t"))
+        .or_else(|| obj.get("time"))?;
+    if let Some(s) = raw.as_str() {
+        return DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc));
+    }
+    let n = raw.as_i64()?;
+    // Handle Unix milliseconds vs seconds.
+    if n > 1_000_000_000_000 {
+        DateTime::from_timestamp_millis(n)
+    } else {
+        DateTime::from_timestamp(n, 0)
     }
 }

@@ -1,5 +1,24 @@
-import type { Machine, PortLink } from "../types";
+import { BILLING_URL } from "../format";
+import type { ActivityItem, Machine, PortLink, Settings } from "../types";
 import type { Bridge, Topics } from "./bridge";
+
+export const DEFAULT_SETTINGS: Settings = {
+  launchAtLogin: false,
+  billing: {
+    hourlyRatesUsd: {
+      "tiny-2g": 0.018,
+      "small-4g": 0.033,
+      "medium-8g": 0.072,
+      "large-16g": 0.168,
+    },
+    fallbackHourlyRateUsd: 0.072,
+    currency: "USD",
+    usdToMyr: 4.45,
+    showQuotaGauge: true,
+    maxVms: 3,
+    maxRunningRamGb: 16,
+  },
+};
 
 export function mockMachine(machine: Partial<Machine> & { name: string }): Machine {
   return {
@@ -16,6 +35,18 @@ export function mockMachine(machine: Partial<Machine> & { name: string }): Machi
   };
 }
 
+const DEFAULT_ACTIVITY: ActivityItem[] = [
+  {
+    id: "ev-1",
+    action: "vm.start.succeeded",
+    summary: "vm.start.succeeded · calm-otter",
+    actorType: "user",
+    targetType: "vm",
+    targetId: "vm-calm-otter",
+    createdAt: "2026-12-23T08:00:00Z",
+  },
+];
+
 const TOPICS: Topics = {
   setup: { cliInstalled: true, auth: "signedIn", authSource: "cliConfig" },
   fleet: {
@@ -28,7 +59,28 @@ const TOPICS: Topics = {
     refreshedAt: "2026-12-23T08:00:00Z",
     error: null,
   },
-  settings: { launchAtLogin: false },
+  settings: DEFAULT_SETTINGS,
+  billing: {
+    estimate: {
+      todayUsd: 0.14,
+      monthUsd: 1.26,
+      today: 0.14,
+      month: 1.26,
+      currency: "USD",
+      usdToMyr: 4.45,
+      runningHoursToday: 2,
+      runningHoursMonth: 17.5,
+      billingUrl: BILLING_URL,
+    },
+    quota: {
+      activeVms: 2,
+      maxVms: 3,
+      runningRamGb: 8,
+      maxRunningRamGb: 16,
+      show: true,
+    },
+  },
+  telemetry: null,
 };
 
 export interface MockBridge extends Bridge {
@@ -65,7 +117,26 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
     installCli: async () => setSetup({ cliInstalled: true }),
     signIn: async () => setSetup({ auth: "signedIn", authSource: "cliConfig" }),
     refreshFleet: async () => {},
-    updateSettings: async (settings) => send("settings", settings),
+    updateSettings: async (settings) => {
+      send("settings", settings);
+      const { currency, usdToMyr, showQuotaGauge, maxVms, maxRunningRamGb } = settings.billing;
+      const factor = currency === "MYR" ? usdToMyr : 1;
+      send("billing", {
+        estimate: {
+          ...topics.billing.estimate,
+          currency,
+          usdToMyr,
+          today: topics.billing.estimate.todayUsd * factor,
+          month: topics.billing.estimate.monthUsd * factor,
+        },
+        quota: {
+          ...topics.billing.quota,
+          show: showQuotaGauge,
+          maxVms,
+          maxRunningRamGb,
+        },
+      });
+    },
     openUrl: async () => {},
     listPortLinks: async () => [],
     createPortLink: async (vmName, port): Promise<PortLink> => ({
@@ -123,5 +194,8 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
     foreignLeases: async () => [],
     setDeleteLock: async (id, locked) => change(id, { locked }),
     deleteMachine: async (id) => setMachines(topics.fleet.machines.filter((m) => m.id !== id)),
+    watchVmMetrics: async (vmId) => (vmId && topics.telemetry?.vmId === vmId ? topics.telemetry : null),
+    getActivity: async (vmId, limit = 30) =>
+      DEFAULT_ACTIVITY.filter((item) => !vmId || item.targetId === vmId).slice(0, limit),
   };
 }

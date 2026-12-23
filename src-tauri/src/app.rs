@@ -4,6 +4,7 @@
 use crate::bruny::{AuthEnv, AuthSource, BrunyApiError, BrunyCli, BrunyRestClient, Vm, auth};
 use crate::clock::SharedClock;
 use crate::contracts::LeaseGuard;
+use crate::cost::{self, BillingSummary};
 use crate::events::EventsHub;
 use crate::fleet::{Fleet, FleetView};
 use crate::lifecycle::Lifecycle;
@@ -11,6 +12,7 @@ use crate::paths::AppPaths;
 use crate::poller::{self, Cadence};
 use crate::process;
 use crate::store::{Settings, Store};
+use crate::telemetry::{self, ActivityItem, MetricsSnapshot, Telemetry};
 use crate::transport::{BrunyAccess, PrivateSshTunnel, SshIdentity};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -78,6 +80,7 @@ pub struct App {
     pub clock: SharedClock,
     pub store: Store,
     pub events: EventsHub,
+    pub telemetry: Telemetry,
     pub leases: Arc<dyn LeaseGuard>,
     pub transport: Arc<PrivateSshTunnel>,
     /// What the lifecycle actions use beyond Bruny itself.
@@ -107,6 +110,7 @@ impl App {
             clock,
             store,
             events: EventsHub::default(),
+            telemetry: Telemetry::default(),
             leases,
             transport: Arc::new(PrivateSshTunnel::new("ssh", identity, app.clone())),
             lifecycle: Lifecycle::default(),
@@ -124,7 +128,14 @@ impl App {
         let open = || self.popover_open.subscribe();
         let fleet = poller::run(self.clock.clone(), FLEET, open(), || self.refresh_fleet());
         let events = poller::run(self.clock.clone(), EVENTS, open(), || self.refresh_events());
-        tokio::join!(fleet, events, self.run_reaper());
+        let metrics = telemetry::run_poller(
+            self.clock.clone(),
+            open(),
+            self.telemetry.subscribe_selected(),
+            |vm_id| self.telemetry.snapshot(vm_id).map(|s| s.fetched_at),
+            |vm_id| self.refresh_metrics(vm_id),
+        );
+        tokio::join!(fleet, events, metrics, self.run_reaper());
     }
 
     pub fn set_popover_open(&self, open: bool) {
@@ -193,6 +204,7 @@ impl App {
             // Both belong to the account of the key before.
             *self.fleet.lock().unwrap() = Fleet::default();
             self.events.clear();
+            self.telemetry.clear();
         }
         if connection.view() != before {
             self.emit("setup", &connection.view());
@@ -250,15 +262,78 @@ impl App {
             }
         };
         self.emit("fleet", &self.fleet());
+        self.emit("billing", &self.billing_summary());
         retry_after
     }
 
     async fn refresh_events(&self) -> Option<Duration> {
         let client = self.client().await?;
-        let error = self.events.poll(&client).await.err()?;
-        tracing::warn!("could not refresh events: {error}");
-        self.reject_key(&client, &error).await;
-        error.retry_after()
+        if let Some(error) = self.events.poll(&client).await.err() {
+            tracing::warn!("could not refresh events: {error}");
+            self.reject_key(&client, &error).await;
+            return error.retry_after();
+        }
+        self.emit("billing", &self.billing_summary());
+        None
+    }
+
+    async fn refresh_metrics(&self, vm_id: String) -> Option<Duration> {
+        let Some(client) = self.client().await else {
+            return Some(Duration::from_secs(5));
+        };
+        let (snapshot, retry_after) = match client.get_vm_metrics(&vm_id).await {
+            Ok(metrics) => (
+                MetricsSnapshot {
+                    vm_id: vm_id.clone(),
+                    metrics,
+                    fetched_at: self.clock.now(),
+                    error: None,
+                },
+                None,
+            ),
+            Err(e) => {
+                tracing::warn!("could not refresh metrics for {vm_id}: {e}");
+                self.reject_key(&client, &e).await;
+                let previous = self
+                    .telemetry
+                    .snapshot(&vm_id)
+                    .map(|s| s.metrics)
+                    .unwrap_or_default();
+                (
+                    MetricsSnapshot {
+                        vm_id: vm_id.clone(),
+                        metrics: previous,
+                        fetched_at: self.clock.now(),
+                        error: Some(e.to_string()),
+                    },
+                    e.retry_after(),
+                )
+            }
+        };
+        self.telemetry.record(snapshot.clone());
+        self.emit("telemetry", &snapshot);
+        retry_after
+    }
+
+    pub fn get_vm_metrics(&self, vm_id: &str) -> Option<MetricsSnapshot> {
+        self.telemetry.snapshot(vm_id)
+    }
+
+    pub fn watch_vm_metrics(&self, vm_id: Option<String>) -> Option<MetricsSnapshot> {
+        let cached = vm_id.as_deref().and_then(|id| self.telemetry.snapshot(id));
+        self.telemetry.set_selected_vm(vm_id);
+        cached
+    }
+
+    pub fn activity(&self, vm_id: Option<&str>, limit: usize) -> Vec<ActivityItem> {
+        telemetry::activity_from_events(&self.events.recent(), vm_id, limit)
+    }
+
+    pub fn billing_summary(&self) -> BillingSummary {
+        let events = self.events.recent();
+        let vms = self.fleet.lock().unwrap().vms.clone();
+        let billing = self.settings().billing;
+        cost::billing_summary(&events, &vms, &billing, self.clock.now())
     }
 
     /// After a 401, back to onboarding, unless another key has been picked up meanwhile.
@@ -284,6 +359,7 @@ impl App {
             Ok(())
         })?;
         self.emit("settings", &self.settings());
+        self.emit("billing", &self.billing_summary());
         Ok(())
     }
 

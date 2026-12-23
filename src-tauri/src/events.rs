@@ -24,6 +24,11 @@ impl Default for EventsHub {
 }
 
 impl EventsHub {
+    /// The latest events, newest first, without creating a broadcast receiver.
+    pub fn recent(&self) -> Vec<Arc<BrunyEvent>> {
+        self.recent.lock().unwrap().iter().cloned().collect()
+    }
+
     /// The latest events, newest first, and every one that comes after them, oldest first.
     pub fn subscribe(&self) -> (Vec<Arc<BrunyEvent>>, broadcast::Receiver<Arc<BrunyEvent>>) {
         let recent = self.recent.lock().unwrap();

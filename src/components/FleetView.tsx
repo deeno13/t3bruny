@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Fleet, Machine } from "../types";
+import { BillingSummaryStrip } from "./BillingSummaryStrip";
 import { CleanupWarnings } from "./CleanupWarnings";
 import { Disclaimer } from "./Disclaimer";
 import { Header } from "./Header";
@@ -34,6 +35,7 @@ export function FleetView({ fleet, onOpen, onSettings }: Props) {
           </svg>
         </button>
       </Header>
+      <BillingSummaryStrip />
       <main>
         {fleet?.error && <p role="alert">{fleet.error}</p>}
         <CleanupWarnings names={fleet?.cleanupWarnings ?? []} />

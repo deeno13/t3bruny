@@ -94,3 +94,50 @@ async fn errors_say_what_to_do_next() {
         Err(BrunyApiError::Decode(_))
     ));
 }
+
+#[tokio::test]
+async fn parses_vm_metrics_across_response_shapes() {
+    let bruny = MockBruny::start().await;
+    let client = bruny.client();
+
+    // Series-map shape with optional/missing disk field.
+    bruny.on(
+        "/v1/vms/vm-1/metrics",
+        200,
+        json!({
+            "cpu": [
+                { "t": "2026-12-23T08:00:00Z", "v": 12.5 },
+                { "timestamp": 1_798_012_860, "value": 25.0 }
+            ],
+            "memory": [
+                { "ts": 1_798_012_800_000_i64, "used": 2, "total": 8 }
+            ]
+        }),
+    );
+    let m1 = client.get_vm_metrics("vm-1").await.unwrap();
+    assert_eq!(m1.cpu.len(), 2);
+    assert_eq!(m1.cpu[0].value, 12.5);
+    assert_eq!(m1.cpu[1].value, 25.0);
+    assert_eq!(m1.ram.len(), 1);
+    assert!((m1.ram[0].value - 25.0).abs() < 1e-6);
+    assert!(m1.disk.is_empty());
+
+    // Combined sample-array shape with aliased fields and missing values.
+    bruny.on(
+        "/v1/vms/vm-2/metrics",
+        200,
+        json!({
+            "points": [
+                { "timestamp": "2026-12-23T08:00:00Z", "cpu_pct": 10.0, "mem_pct": 40.0, "disk_pct": 55.5 },
+                { "timestamp": "2026-12-23T08:01:00Z", "cpu": 18.0 }
+            ]
+        }),
+    );
+    let m2 = client.get_vm_metrics("vm-2").await.unwrap();
+    assert_eq!(
+        m2.cpu.iter().map(|p| p.value).collect::<Vec<_>>(),
+        [10.0, 18.0]
+    );
+    assert_eq!(m2.ram.iter().map(|p| p.value).collect::<Vec<_>>(), [40.0]);
+    assert_eq!(m2.disk.iter().map(|p| p.value).collect::<Vec<_>>(), [55.5]);
+}
