@@ -1,12 +1,13 @@
-use crate::support::{KEY, MockBruny, page, vm};
+use crate::support::{KEY, MockBruny, fake_cli, fake_executable, page, vm};
 use async_trait::async_trait;
 use chrono::DateTime;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::fs;
+use std::io::Write;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use t3bruny_lib::app::{App, AuthState};
 use t3bruny_lib::bruny::AuthEnv;
@@ -16,7 +17,9 @@ use t3bruny_lib::mcp::clients::{Client, ClientConfigs};
 use t3bruny_lib::mcp::tools::Tool;
 use t3bruny_lib::mcp::{DEFAULT_PORT, McpServer, endpoint};
 use t3bruny_lib::paths::AppPaths;
-use t3bruny_lib::store::Settings;
+use t3bruny_lib::store::{Settings, TrackedBurst};
+use t3bruny_lib::worker_pool::host_short;
+use t3bruny_lib::worker_pool::lock_store::{Holder, LockStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const EXCLUDED: [&str; 5] = [
@@ -51,7 +54,7 @@ impl LeaseGuard for Pool {
 /// A signed-in app, against a mock Bruny and with its files in a temp dir.
 struct Desktop {
     bruny: MockBruny,
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     app: Arc<App>,
 }
 
@@ -66,10 +69,16 @@ impl Desktop {
             json!({ "url": bruny.url, "api_key": KEY }).to_string(),
         )
         .unwrap();
-        crate::support::fake_cli(&root.path().join("bin"), "exit 0");
+        fake_cli(&root.path().join("bin"), "exit 0");
+        // An `ssh` that reaches no lock host.
+        fake_executable(&root.path().join("path/ssh"), "exit 255");
+        let path = [root.path().join("path"), "/bin".into()];
         let app = App::new(
             paths,
-            AuthEnv::default(),
+            AuthEnv {
+                path: Some(std::env::join_paths(path).unwrap()),
+                ..AuthEnv::default()
+            },
             Arc::new(SystemClock),
             Arc::new(Pool),
             Box::new(|_, _| {}),
@@ -82,11 +91,7 @@ impl Desktop {
             ..app.settings()
         })
         .unwrap();
-        Self {
-            bruny,
-            _root: root,
-            app,
-        }
+        Self { bruny, root, app }
     }
 
     async fn serve(&self) -> (Arc<McpServer>, SocketAddr) {
@@ -99,6 +104,56 @@ impl Desktop {
     fn machines(&self, machines: &[(&str, &str, &str)]) {
         let items = machines.iter().map(|(id, name, s)| vm(id, name, s));
         self.bruny.on("/v1/vms", 200, page(items.collect(), None));
+    }
+
+    /// Installs a `bruny` that logs its arguments and then runs `body`.
+    fn cli(&self, body: &str) {
+        let script = format!(
+            "printf '%s\\n' \"$*\" >> '{}'\n{body}",
+            self.root.path().join("bruny.log").display()
+        );
+        fake_cli(&self.root.path().join("bin"), &script);
+    }
+
+    fn cli_log(&self) -> Vec<String> {
+        fs::read_to_string(self.root.path().join("bruny.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn enable_pool(&self, lock_host: &str) {
+        let mut settings = self.app.settings();
+        settings.worker_pool.enabled = true;
+        settings.worker_pool.lock_host = lock_host.to_owned();
+        settings.worker_pool.workers = vec!["worker-02".into()];
+        self.app.save_settings(settings).unwrap();
+    }
+
+    fn locks(&self) -> LockStore {
+        LockStore::Local {
+            root: AppPaths::under(self.root.path()).pool_lock_dir().to_owned(),
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    async fn lease(&self, worker: &str, owner: &str) {
+        let holder = Holder {
+            owner: owner.into(),
+            host: host_short(),
+            label: "ci".into(),
+        };
+        self.locks().acquire(worker, &holder, 600).await.unwrap();
+    }
+
+    async fn leased(&self, worker: &str) -> bool {
+        self.locks()
+            .snapshot()
+            .await
+            .unwrap()
+            .live(worker)
+            .is_some()
     }
 
     /// Makes `action` on the machine work, taking it from one status to another.
@@ -149,6 +204,30 @@ async fn call(address: SocketAddr, name: &str, arguments: Value) -> (String, boo
         result["content"][0]["text"].as_str().unwrap().to_owned(),
         result["isError"].as_bool().unwrap(),
     )
+}
+
+async fn tool_names(address: SocketAddr) -> Vec<String> {
+    let tools = rpc(address, "tools/list", json!({})).await["result"]["tools"].clone();
+    let tools = tools.as_array().unwrap().iter();
+    tools
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// What a tool that succeeded answered with.
+async fn answer(address: SocketAddr, name: &str, arguments: Value) -> Value {
+    let (text, failed) = call(address, name, arguments).await;
+    assert!(!failed, "{name}: {text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The message of a failure that only the user can get past.
+async fn needs_the_user(address: SocketAddr, name: &str, arguments: Value) -> String {
+    let (text, failed) = call(address, name, arguments).await;
+    assert!(failed, "{name}: {text}");
+    let error: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(error["code"], "desktop_confirmation_required");
+    error["message"].as_str().unwrap().to_owned()
 }
 
 /// The status line of the answer to a request written by hand.
@@ -250,25 +329,43 @@ async fn speaks_streamable_http() {
     }
 }
 
+const TOOLS: [&str; 8] = [
+    "list_machines",
+    "wake_machine",
+    "pause_machine",
+    "get_metrics",
+    "create_machine",
+    "create_snapshot",
+    "fork_snapshot",
+    "manage_port_links",
+];
+const POOL_TOOLS: [&str; 3] = ["pool_status", "pool_acquire", "pool_release"];
+
 #[tokio::test]
-async fn only_the_safe_tools_exist() {
+async fn only_the_safe_tools_exist_and_the_pool_ones_only_while_it_is_on() {
     let desktop = Desktop::new().await;
     desktop.machines(&[("vm-1", "calm-otter", "running")]);
     let (_server, address) = desktop.serve().await;
-
-    let tools = rpc(address, "tools/list", json!({})).await["result"]["tools"].clone();
-    let names: Vec<&str> = tools
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["list_machines", "wake_machine", "pause_machine"]);
-    for name in EXCLUDED {
-        let params = json!({ "name": name, "arguments": { "machine": "calm-otter" } });
+    let unknown = async |name: &str| {
+        let arguments = json!({ "machine": "calm-otter", "worker": "calm-otter" });
+        let params = json!({ "name": name, "arguments": arguments });
         let answer = rpc(address, "tools/call", params).await;
         assert_eq!(answer["error"]["code"], -32602, "{name}");
         assert!(rpc(address, name, json!({})).await["error"]["code"] == -32601);
+    };
+
+    assert_eq!(tool_names(address).await, TOOLS);
+    for name in EXCLUDED.into_iter().chain(POOL_TOOLS) {
+        unknown(name).await;
+    }
+
+    desktop.enable_pool("");
+    assert_eq!(
+        tool_names(address).await,
+        [&TOOLS[..], &POOL_TOOLS].concat()
+    );
+    for name in EXCLUDED {
+        unknown(name).await;
     }
     assert_eq!(desktop.bruny.requests(), Vec::<String>::new());
 }
@@ -619,4 +716,313 @@ fn keeps_permissions_and_writes_through_symlinks() {
     let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(real), 0o640);
     assert_eq!(mode(configs.path(Client::ClaudeCode)), 0o600);
+}
+
+#[tokio::test]
+async fn reads_metrics_without_waking_a_machine() {
+    let desktop = Desktop::new().await;
+    desktop.machines(&[
+        ("vm-1", "calm-otter", "running"),
+        ("vm-2", "idle-yak", "stopped"),
+    ]);
+    desktop.bruny.on(
+        "/v1/vms/vm-1/metrics",
+        200,
+        json!({ "cpu": [{ "timestamp": "2026-12-24T08:00:00Z", "value": 12.5 }] }),
+    );
+    let (_server, address) = desktop.serve().await;
+    let of = |machine: &str| json!({ "vm_id_or_name": machine });
+
+    for _ in 0..2 {
+        let metrics = answer(address, "get_metrics", of("calm-otter")).await;
+        assert_eq!(metrics["metrics"]["cpu"][0]["value"], 12.5);
+        assert_eq!(metrics["powerState"], "running");
+    }
+    // The second answer was still fresh.
+    assert_eq!(desktop.bruny.count("GET /v1/vms/vm-1/metrics"), 1);
+
+    let (text, failed) = call(address, "get_metrics", of("idle-yak")).await;
+    assert!(failed && text.contains("not running"), "{text}");
+
+    desktop.machines(&[("vm-1", "calm-otter", "stopped")]);
+    desktop.app.refresh_fleet().await;
+    let metrics = answer(address, "get_metrics", of("vm-1")).await;
+    assert_eq!(metrics["powerState"], "paused");
+    assert_eq!(metrics["metrics"]["cpu"][0]["value"], 12.5);
+
+    assert_eq!(desktop.bruny.count("GET /v1/vms/vm-1/metrics"), 1);
+    assert_eq!(desktop.bruny.count("GET /v1/vms/vm-2/metrics"), 0);
+    let requests = desktop.bruny.requests();
+    assert!(
+        requests.iter().all(|r| r.starts_with("GET ")),
+        "{requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn creates_a_machine() {
+    let desktop = Desktop::new().await;
+    desktop.machines(&[]);
+    desktop.cli(r#"echo '{"id":"vm-new","name":"fresh"}'"#);
+    let (_server, address) = desktop.serve().await;
+
+    let new = json!({
+        "region": "kul1", "plan": "medium-8g", "image": "debian-13-desktop",
+        "name": "fresh", "starter": "laravel",
+    });
+    let machine = answer(address, "create_machine", new).await;
+
+    assert_eq!(machine, json!({ "id": "vm-new", "name": "fresh" }));
+    assert_eq!(
+        desktop.cli_log(),
+        [
+            "create --starter laravel --no-wait --json --region kul1 --size medium-8g \
+          --image debian-13-desktop fresh"
+        ]
+    );
+    let (text, failed) = call(address, "create_machine", json!({ "region": "kul1" })).await;
+    assert!(failed && text.contains("invalid arguments"), "{text}");
+    assert_eq!(desktop.cli_log().len(), 1);
+}
+
+#[tokio::test]
+async fn takes_a_snapshot_and_forks_it() {
+    let desktop = Desktop::new().await;
+    desktop.machines(&[("vm-1", "calm-otter", "running")]);
+    desktop
+        .bruny
+        .on("/v1/vms/vm-1", 200, vm("vm-1", "calm-otter", "running"));
+    desktop.cli(
+        r#"case "$1" in
+  snapshot) echo '{"id":"snap-1","name":"dev-golden"}' ;;
+  fork) echo '[{"id":"vm-2","name":"copy-1"},{"id":"vm-3","name":"copy-2"}]' ;;
+esac"#,
+    );
+    let (_server, address) = desktop.serve().await;
+
+    let taken = json!({
+        "vm_id_or_name": "calm-otter", "name": "dev-golden", "description": "clean",
+    });
+    let snapshot = answer(address, "create_snapshot", taken).await;
+    assert_eq!(snapshot["id"], "snap-1");
+
+    let fork = json!({ "snapshot": "dev-golden", "name": "copy", "count": 2 });
+    let machines = answer(address, "fork_snapshot", fork).await;
+    assert_eq!(machines[1], json!({ "id": "vm-3", "name": "copy-2" }));
+    // Still to be given identities of their own.
+    desktop.app.store.read(|state| {
+        assert!(state.pending_forks.contains("vm-2") && state.pending_forks.contains("vm-3"));
+    });
+    assert_eq!(
+        desktop.cli_log(),
+        [
+            "snapshot create calm-otter --json --name dev-golden --description clean",
+            "fork dev-golden --snapshot --count 2 --json --name copy",
+        ]
+    );
+
+    let unnamed = json!({ "vm_id_or_name": "calm-otter" });
+    let (text, failed) = call(address, "create_snapshot", unnamed).await;
+    assert!(failed && text.contains("`name` is required"), "{text}");
+}
+
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn manages_token_protected_port_links_and_keeps_tokens_out_of_logs() {
+    // The test's runtime has one thread, so this sees what the server and its tools log.
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+    // With only one subscriber registered, `tracing` lets a test on another thread, which has
+    // none, switch a log line off for this one too.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+
+    let desktop = Desktop::new().await;
+    desktop.machines(&[("vm-1", "calm-otter", "running")]);
+    desktop.cli(
+        r#"link='{"id":"lnk-1","port":3000,"url":"https://a.bruny.link?_token=tok_secret","public":false}'
+case "$2" in
+  list) echo "[$link]" ;;
+  rm) ;;
+  rename) echo "$link" ;;
+  calm-otter)
+    case "$3" in
+      3000) echo "$link" ;;
+      4000) echo "not json https://a.bruny.link?_token=tok_secret" ;;
+      *) echo "failed https://a.bruny.link?_token=tok_secret" >&2; exit 1 ;;
+    esac ;;
+esac"#,
+    );
+    let (_server, address) = desktop.serve().await;
+    let links = |action: &str, more: Value| {
+        let mut arguments = json!({ "action": action, "vm_id_or_name": "calm-otter" });
+        let more = more.as_object().unwrap().clone();
+        arguments.as_object_mut().unwrap().extend(more);
+        arguments
+    };
+
+    for arguments in [
+        links("public", json!({ "port": 3000 })),
+        links("create", json!({ "port": 3000, "public": true })),
+        links(
+            "rename",
+            json!({ "port": 3000, "name": "abc", "public": "true" }),
+        ),
+    ] {
+        let (text, failed) = call(address, "manage_port_links", arguments).await;
+        assert!(failed && text.contains("cannot be made public"), "{text}");
+    }
+    for arguments in [
+        links("protect", json!({ "port": 3000 })),
+        links("rename", json!({ "port": 3000, "name": "--public" })),
+    ] {
+        assert!(call(address, "manage_port_links", arguments).await.1);
+    }
+    assert_eq!(desktop.cli_log(), Vec::<String>::new());
+
+    let url = "https://a.bruny.link?_token=tok_secret";
+    let listed = answer(address, "manage_port_links", links("list", json!({}))).await;
+    assert_eq!(listed[0]["url"], url);
+    let new = links("create", json!({ "port": 3000 }));
+    let created = answer(address, "manage_port_links", new).await;
+    assert_eq!(created["url"], url);
+    let renamed = links("rename", json!({ "port": "lnk-1", "name": "preview" }));
+    answer(address, "manage_port_links", renamed).await;
+    let gone = links("delete", json!({ "port": 3000 }));
+    let (text, failed) = call(address, "manage_port_links", gone).await;
+    assert!(!failed, "{text}");
+    assert_eq!(
+        desktop.cli_log(),
+        [
+            "host list calm-otter --json",
+            "host calm-otter 3000 --json",
+            "host list calm-otter --json",
+            "host rename calm-otter 3000 preview --json",
+            "host rm calm-otter 3000",
+        ]
+    );
+
+    for port in [4000, 5000] {
+        let new = links("create", json!({ "port": port }));
+        let (text, failed) = call(address, "manage_port_links", new).await;
+        assert!(failed && !text.contains("tok_secret"), "{text}");
+    }
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("the MCP tool manage_port_links failed"),
+        "{logs}"
+    );
+    assert!(logs.contains("_token=[REDACTED]"), "{logs}");
+    assert!(!logs.contains("tok_secret"), "{logs}");
+}
+
+#[tokio::test]
+async fn leaves_the_local_lock_fallback_to_the_user() {
+    let desktop = Desktop::new().await;
+    desktop.machines(&[("vm-1", "worker-02", "running")]);
+    desktop.enable_pool("lock-host");
+    let (_server, address) = desktop.serve().await;
+
+    let status = answer(address, "pool_status", json!({})).await;
+    assert_eq!(status["source"], "local");
+    assert_eq!(status["usingFallback"], true);
+    assert_eq!(
+        status["workers"][0],
+        json!({ "name": "worker-02", "lease": null })
+    );
+
+    let why = needs_the_user(address, "pool_acquire", json!({ "burst": true })).await;
+    assert!(why.contains("unreachable"), "{why}");
+    assert!(!desktop.leased("worker-02").await);
+
+    desktop.lease("worker-02", "someone").await;
+    let worker = json!({ "worker": "worker-02" });
+    needs_the_user(address, "pool_release", worker).await;
+    assert!(desktop.leased("worker-02").await);
+    assert_eq!(desktop.bruny.count("POST /v1/vms/vm-1/actions"), 0);
+}
+
+#[tokio::test]
+async fn acquires_and_releases_a_worker() {
+    let desktop = Desktop::new().await;
+    desktop.machines(&[("vm-1", "worker-02", "running")]);
+    desktop.actionable("vm-1", "worker-02", "running", "stopped");
+    desktop.enable_pool("");
+    let (_server, address) = desktop.serve().await;
+
+    let taken = answer(address, "pool_acquire", json!({ "label": "agent" })).await;
+    assert_eq!(taken, json!({ "kind": "acquired", "worker": "worker-02" }));
+    let status = answer(address, "pool_status", json!({})).await;
+    assert_eq!(status["workers"][0]["lease"]["label"], "agent");
+
+    let worker = json!({ "worker": "worker-02" });
+    let done = answer(address, "pool_release", worker).await;
+    assert_eq!(done, json!({ "kind": "released", "worker": "worker-02" }));
+    assert!(!desktop.leased("worker-02").await);
+}
+
+#[tokio::test]
+async fn deletes_only_a_burst_fork_this_install_tracked_and_owns() {
+    let desktop = Desktop::new().await;
+    let names = ["burst-mine", "burst-manual", "burst-theirs"];
+    let machines = names.map(|name| (format!("vm-{name}"), name));
+    let listed = machines
+        .each_ref()
+        .map(|(id, name)| (id.as_str(), *name, "running"));
+    desktop.machines(&listed);
+    for (id, name) in &machines {
+        let path = format!("/v1/vms/{id}");
+        desktop.bruny.on(&path, 200, vm(id, name, "running"));
+    }
+    desktop.enable_pool("");
+    let owner = desktop.app.pool_owner().unwrap();
+    desktop
+        .app
+        .store
+        .update(|state| {
+            for name in ["burst-mine", "burst-theirs"] {
+                let tracked = TrackedBurst {
+                    vm_name: name.into(),
+                    vm_id: format!("vm-{name}"),
+                    owner: owner.clone(),
+                    created_at: DateTime::UNIX_EPOCH,
+                };
+                state.tracked_bursts.insert(name.into(), tracked);
+            }
+            Ok(())
+        })
+        .unwrap();
+    desktop.lease("burst-mine", &owner).await;
+    desktop.lease("burst-manual", &owner).await;
+    desktop.lease("burst-theirs", "someone-else").await;
+    let (_server, address) = desktop.serve().await;
+
+    for name in ["burst-manual", "burst-theirs"] {
+        let why = needs_the_user(address, "pool_release", json!({ "worker": name })).await;
+        assert!(why.contains(name), "{why}");
+        assert_eq!(desktop.bruny.count(&format!("DELETE /v1/vms/vm-{name}")), 0);
+        assert!(desktop.leased(name).await);
+    }
+    let mine = json!({ "worker": "burst-mine" });
+    let done = answer(address, "pool_release", mine).await;
+    assert_eq!(done["kind"], "released");
+    assert_eq!(desktop.bruny.count("DELETE /v1/vms/vm-burst-mine"), 1);
+    assert!(!desktop.leased("burst-mine").await);
 }

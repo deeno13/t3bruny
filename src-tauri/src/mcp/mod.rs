@@ -241,7 +241,7 @@ impl Service {
             "initialize" => Ok(initialize(params)),
             "ping" => Ok(json!({})),
             "tools/list" => {
-                let tools: Vec<Value> = self.tools.iter().map(Tool::describe).collect();
+                let tools: Vec<Value> = self.offered().map(Tool::describe).collect();
                 Ok(json!({ "tools": tools }))
             }
             "tools/call" => self.call(params).await,
@@ -249,9 +249,17 @@ impl Service {
         }
     }
 
+    /// The `pool_` tools exist only while the Worker Pool is on.
+    fn offered(&self) -> impl Iterator<Item = &Tool> {
+        let pool = self.app.settings().worker_pool.enabled;
+        self.tools
+            .iter()
+            .filter(move |tool| pool || !tool.name.starts_with("pool_"))
+    }
+
     async fn call(&self, params: &Value) -> RpcResult {
         let name = params["name"].as_str().unwrap_or_default();
-        let Some(tool) = self.tools.iter().find(|tool| tool.name == name) else {
+        let Some(tool) = self.offered().find(|tool| tool.name == name) else {
             return Err((-32602, format!("unknown tool {name}")));
         };
         let run = (tool.run)(self.app.clone(), params["arguments"].clone());
