@@ -14,6 +14,10 @@ An **unofficial** menu bar and system tray control plane for [Bruny](https://bru
 - **Developer launchers:** One-click Open in T3 Code, Bruny Desktop, Attach Terminal (`Ghostty` / `iTerm2` / `Terminal.app`), and Open in Cursor / VS Code Remote-SSH.
 - **Extensible:** Embedded localhost MCP server (streamable HTTP) and an opt-in **Worker Pool** plugin wire-compatible with cross-device `bruny-pool` SSH lock stores.
 
+## Scheduled Automations (v1)
+
+Automatic waking of Paused Machines for scheduled T3 automations is out of scope in v1. For unattended scheduled or webhook turns while away, enable **T3 Connect** (`holdWebhooksWhileOffline: true`) in Machine details or keep the Machine running with **Stay Awake**.
+
 ## Architecture & Docs
 
 - [GLOSSARY.md](GLOSSARY.md) — Canonical domain vocabulary

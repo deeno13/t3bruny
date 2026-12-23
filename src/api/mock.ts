@@ -2,6 +2,7 @@ import { BILLING_URL } from "../format";
 import type {
   ActivityItem,
   Catalog,
+  ConnectStatus,
   Machine,
   McpStatus,
   PortLink,
@@ -143,6 +144,7 @@ const TOPICS: Topics = {
     },
   },
   telemetry: null,
+  connect: null,
   provisioning: { desktopVersion: "0.1.17", machines: [] },
   idlePolicy: {
     planOverride: "auto",
@@ -189,6 +191,22 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
   const setIdlePolicy = (to: Partial<Topics["idlePolicy"]>) => send("idlePolicy", { ...topics.idlePolicy, ...to });
   const pause = (id: string) => change(id, { powerState: "paused", status: "stopped" });
   const answerNudge = (id: string) => send("idleNudge", topics.idleNudge.filter((n) => n.vmId !== id));
+  const connectByVm = new Map<string, ConnectStatus>();
+  const getConnect = (vmId: string): ConnectStatus => {
+    const existing = connectByVm.get(vmId);
+    if (existing) return existing;
+    const initial: ConnectStatus = {
+      vmId,
+      connectEnabled: false,
+      agents: [
+        { provider: "claude", source: "unknown", needsSignIn: false },
+        { provider: "codex", source: "unknown", needsSignIn: false },
+      ],
+      login: null,
+    };
+    connectByVm.set(vmId, initial);
+    return initial;
+  };
   let mcp = mcpStatus(topics.settings.mcpPort);
   return {
     send,
@@ -327,6 +345,38 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
     wakeAndRefresh: async (id) => change(id, { powerState: "running", status: "running", cacheStale: false }),
     dismissT3Removal: async (name) =>
       send("fleet", { ...topics.fleet, t3Removals: topics.fleet.t3Removals?.filter((n) => n !== name) }),
+    getConnectStatus: async (vmId) => getConnect(vmId),
+    enableT3Connect: async (vmId) => {
+      change(vmId, { powerState: "running", status: "running" });
+      const next: ConnectStatus = { ...getConnect(vmId), connectEnabled: true, login: null };
+      connectByVm.set(vmId, next);
+      send("connect", next);
+      return next;
+    },
+    disableT3Connect: async (vmId) => {
+      const next: ConnectStatus = { ...getConnect(vmId), connectEnabled: false, login: null };
+      connectByVm.set(vmId, next);
+      send("connect", next);
+      return next;
+    },
+    startAgentSignIn: async (vmId, provider) => {
+      const current = getConnect(vmId);
+      const next: ConnectStatus = {
+        ...current,
+        login: null,
+        agents: current.agents.map((a) =>
+          a.provider === provider ? { provider, source: "cli", needsSignIn: false } : a,
+        ),
+      };
+      connectByVm.set(vmId, next);
+      send("connect", next);
+      return next;
+    },
+    cancelSignIn: async (vmId) => {
+      const next: ConnectStatus = { ...getConnect(vmId), login: null };
+      connectByVm.set(vmId, next);
+      send("connect", next);
+    },
     inspectLocalProject: async (localPath) => {
       const name = localPath.split("/").filter(Boolean).pop() || "project";
       return {

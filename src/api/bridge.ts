@@ -2,8 +2,10 @@ import { createContext, useContext, useEffect, useState } from "react";
 import type {
   ActivityItem,
   AddProjectResult,
+  AgentProvider,
   BillingSummary,
   Catalog,
+  ConnectStatus,
   DetectedLaunchers,
   Fleet,
   ForeignLease,
@@ -36,6 +38,7 @@ export interface Topics {
   settings: Settings;
   billing: BillingSummary;
   telemetry: MetricsSnapshot | null;
+  connect: ConnectStatus | null;
   provisioning: Provisioning;
   idlePolicy: IdlePolicy;
   idleNudge: IdleNudge[];
@@ -80,6 +83,11 @@ export interface Bridge {
   openInT3Code(vmId: string, threadId: string | null): Promise<void>;
   wakeAndRefresh(vmId: string): Promise<void>;
   dismissT3Removal(name: string): Promise<void>;
+  getConnectStatus(vmId: string): Promise<ConnectStatus>;
+  enableT3Connect(vmId: string): Promise<ConnectStatus>;
+  disableT3Connect(vmId: string): Promise<ConnectStatus>;
+  startAgentSignIn(vmId: string, provider: AgentProvider): Promise<ConnectStatus>;
+  cancelSignIn(vmId: string): Promise<void>;
   inspectLocalProject(localPath: string): Promise<LocalProject>;
   addProject(vmId: string, localPath: string, includeEnvFiles: boolean): Promise<AddProjectResult>;
   pushFolder(

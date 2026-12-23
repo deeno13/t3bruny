@@ -9,13 +9,15 @@ const GET = {
   settings: "get_settings",
   billing: "get_billing_summary",
   telemetry: "get_vm_metrics",
+  connect: "get_connect_status",
   provisioning: "get_provisioning",
   idlePolicy: "get_idle_policy_state",
   idleNudge: "get_idle_nudges",
 } as const;
 
 export const ipc: Bridge = {
-  get: (topic) => (topic === "telemetry" ? Promise.resolve(null as never) : invoke(GET[topic])),
+  get: (topic) =>
+    topic === "telemetry" || topic === "connect" ? Promise.resolve(null as never) : invoke(GET[topic]),
   subscribe(topic, listener) {
     const unlisten = listen(topic, (event) => listener(event.payload as Parameters<typeof listener>[0]));
     return () => void unlisten.then((stop) => stop());
@@ -51,6 +53,11 @@ export const ipc: Bridge = {
   openInT3Code: (vmId, threadId) => invoke("open_in_t3_code", { vmId, threadId }),
   wakeAndRefresh: (vmId) => invoke("wake_and_refresh", { vmId }),
   dismissT3Removal: (name) => invoke("dismiss_t3_removal", { name }),
+  getConnectStatus: (vmId) => invoke("get_connect_status", { vmId }),
+  enableT3Connect: (vmId) => invoke("enable_t3_connect", { vmId }),
+  disableT3Connect: (vmId) => invoke("disable_t3_connect", { vmId }),
+  startAgentSignIn: (vmId, provider) => invoke("start_agent_sign_in", { vmId, provider }),
+  cancelSignIn: (vmId) => invoke("cancel_sign_in", { vmId }),
   inspectLocalProject: (localPath) => invoke("inspect_local_project", { localPath }),
   addProject: (vmId, localPath, includeEnvFiles) =>
     invoke("add_project", { vmId, localPath, includeEnvFiles }),

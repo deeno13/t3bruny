@@ -4,6 +4,8 @@ mod app;
 mod catalog;
 #[cfg(unix)]
 mod cli;
+#[cfg(unix)]
+mod connect;
 mod events;
 #[cfg(unix)]
 mod idle_nudge;

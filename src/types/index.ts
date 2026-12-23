@@ -1,3 +1,4 @@
+export * from "./connect";
 export * from "./fleet";
 export * from "./idle-nudge";
 export * from "./idle-policy";

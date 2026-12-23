@@ -31,7 +31,7 @@ const CLOSED: &str = "the tunnel was closed while it was opening";
 
 pub struct PrivateSshTunnel {
     pub identity: SshIdentity,
-    ssh: OsString,
+    ssh: Mutex<OsString>,
     bruny: Box<dyn BrunyAccess>,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
 }
@@ -44,10 +44,15 @@ impl PrivateSshTunnel {
     ) -> Self {
         Self {
             identity,
-            ssh: ssh.into(),
+            ssh: Mutex::new(ssh.into()),
             bruny: Box::new(bruny),
             slots: Mutex::default(),
         }
+    }
+
+    /// Replaces the `ssh` binary invoked for tunnels and OAuth callback forwards.
+    pub fn set_ssh_program(&self, ssh: impl Into<OsString>) {
+        *self.ssh.lock().unwrap() = ssh.into();
     }
 
     /// Ends every tunnel without waiting, for when the app quits.
@@ -62,11 +67,20 @@ impl PrivateSshTunnel {
         slots.entry(vm_id.to_owned()).or_default().clone()
     }
 
-    fn command(&self, cli: &BrunyCli, vm: &Vm, port: u16) -> Command {
-        let mut cmd = process::command(&self.ssh);
+    /// Builds a hardened app-owned `ssh -N -L` command forwarding `local_port` on loopback
+    /// to `remote_port` on the VM's loopback. Reuses every ADR-0003 hardening option.
+    pub(crate) fn forward_command(
+        &self,
+        cli: &BrunyCli,
+        vm: &Vm,
+        local_port: u16,
+        remote_port: u16,
+    ) -> Command {
+        let ssh = self.ssh.lock().unwrap().clone();
+        let mut cmd = process::command(ssh);
         // Without the user's config, which could forward more or send `BRUNY_API_KEY` along.
         cmd.args(["-N", "-F", "/dev/null", "-L"])
-            .arg(format!("127.0.0.1:{port}:127.0.0.1:{T3_PORT}"))
+            .arg(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"))
             .arg("-i")
             .arg(self.identity.key_file());
         for option in [
@@ -95,6 +109,10 @@ impl PrivateSshTunnel {
             cmd.process_group(0);
         }
         cmd
+    }
+
+    fn command(&self, cli: &BrunyCli, vm: &Vm, port: u16) -> Command {
+        self.forward_command(cli, vm, port, T3_PORT)
     }
 }
 

@@ -85,7 +85,7 @@ impl ProxyMachine {
     }
 
     /// `None`: not known.
-    fn sees_active_turn(&self) -> Option<bool> {
+    pub(crate) fn sees_active_turn(&self) -> Option<bool> {
         self.turns.lock().unwrap().active(self.clock().now())
     }
 

@@ -6,6 +6,7 @@ use crate::bruny::{
 };
 use crate::catalog::CatalogCache;
 use crate::clock::SharedClock;
+use crate::connect::ConnectManager;
 use crate::contracts::{LeaseGuard, ProxyRuntime};
 use crate::cost::{self, BillingSummary};
 use crate::events::EventsHub;
@@ -95,6 +96,7 @@ pub struct App {
     /// What the lifecycle actions use beyond Bruny itself.
     pub lifecycle: Lifecycle,
     pub catalog: CatalogCache,
+    pub connect: ConnectManager,
     pub(crate) provisioning: Provisioning,
     /// Process/URL launcher hooks for developer launchers.
     pub launchers: LauncherHost,
@@ -142,6 +144,7 @@ impl App {
                 proxies,
                 lifecycle: Lifecycle::default(),
                 catalog,
+                connect: ConnectManager::default(),
                 provisioning: Provisioning::default(),
                 launchers: LauncherHost::default(),
                 idle_policy: IdlePolicy::default(),

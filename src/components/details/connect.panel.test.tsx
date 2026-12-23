@@ -1,0 +1,168 @@
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { createMockBridge, mockMachine } from "../../api/mock";
+import { renderApp } from "../../test/render";
+import type { ConnectStatus } from "../../types";
+
+const managed = (machine: Partial<Parameters<typeof mockMachine>[0]> = {}) =>
+  createMockBridge({
+    fleet: {
+      machines: [
+        mockMachine({
+          name: "calm-otter",
+          powerState: "running",
+          status: "running",
+          localPort: 42700,
+          paired: true,
+          ...machine,
+        }),
+      ],
+      refreshedAt: "2026-12-23T08:00:00Z",
+      error: null,
+    },
+  });
+
+const openDetails = async (bridge: ReturnType<typeof createMockBridge>) => {
+  await renderApp(bridge);
+  await userEvent.click(await screen.findByRole("button", { name: /calm-otter/ }));
+};
+
+describe("T3 Connect panel", () => {
+  it("is hidden on Plain VMs", async () => {
+    await openDetails(managed({ localPort: null, paired: false }));
+    expect(screen.queryByRole("switch", { name: "T3 Connect" })).toBeNull();
+  });
+
+  it("shows the scheduled-automation limitation note", async () => {
+    await openDetails(managed());
+    const note = await screen.findByText(/Paused Machines do not auto-wake for scheduled automations/i);
+    expect(note.textContent).toContain("T3 Connect");
+    expect(note.textContent).toContain("Stay Awake");
+  });
+
+  it("toggles T3 Connect on and off", async () => {
+    const bridge = managed();
+    const enable = vi.spyOn(bridge, "enableT3Connect");
+    const disable = vi.spyOn(bridge, "disableT3Connect");
+    await openDetails(bridge);
+
+    const toggle = (await screen.findByRole("switch", { name: "T3 Connect" })) as HTMLInputElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.checked).toBe(false);
+
+    await userEvent.click(toggle);
+    expect(enable).toHaveBeenCalledWith("vm-calm-otter");
+    await waitFor(() => expect(toggle.checked).toBe(true));
+
+    await userEvent.click(toggle);
+    expect(disable).toHaveBeenCalledWith("vm-calm-otter");
+    await waitFor(() => expect(toggle.checked).toBe(false));
+  });
+
+  it("shows pending approval URL and supports cancellation", async () => {
+    const bridge = managed();
+    const cancel = vi.spyOn(bridge, "cancelSignIn");
+    const openUrl = vi.spyOn(bridge, "openUrl");
+    let resolveEnable!: (value: ConnectStatus) => void;
+    bridge.enableT3Connect = () =>
+      new Promise<ConnectStatus>((resolve) => {
+        resolveEnable = resolve;
+      });
+    bridge.cancelSignIn = async (vmId) => {
+      await cancel(vmId);
+      bridge.send("connect", {
+        vmId,
+        connectEnabled: false,
+        agents: [
+          { provider: "claude", source: "dashboard", needsSignIn: false },
+          { provider: "codex", source: "none", needsSignIn: true },
+        ],
+        login: null,
+      });
+    };
+
+    await openDetails(bridge);
+    const toggle = (await screen.findByRole("switch", { name: "T3 Connect" })) as HTMLInputElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    await userEvent.click(toggle);
+
+    bridge.send("connect", {
+      vmId: "vm-calm-otter",
+      connectEnabled: false,
+      agents: [
+        { provider: "claude", source: "dashboard", needsSignIn: false },
+        { provider: "codex", source: "none", needsSignIn: true },
+      ],
+      login: {
+        kind: "t3Connect",
+        step: "browser",
+        approvalUrl: "https://t3.codes/connect/approve?code=ABCD",
+      },
+    });
+
+    const openLink = await screen.findByRole("button", { name: "Open approval page" });
+    await userEvent.click(openLink);
+    expect(openUrl).toHaveBeenCalledWith("https://t3.codes/connect/approve?code=ABCD");
+
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    await userEvent.click(cancelBtn);
+    expect(cancel).toHaveBeenCalledWith("vm-calm-otter");
+    resolveEnable({
+      vmId: "vm-calm-otter",
+      connectEnabled: false,
+      agents: [],
+      login: null,
+    });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull());
+  });
+
+  it("disables Cancel during the finishing step", async () => {
+    const bridge = managed();
+    bridge.getConnectStatus = async (vmId) => ({
+      vmId,
+      connectEnabled: false,
+      agents: [],
+      login: { kind: "t3Connect", step: "finishing", approvalUrl: null },
+    });
+    await openDetails(bridge);
+    const cancelBtn = (await screen.findByRole("button", { name: "Cancel" })) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(true);
+    expect(screen.getByText(/T3 Connect · Finishing…/)).toBeTruthy();
+  });
+
+  it("hides agent sign-in when a saved Bruny dashboard login is detected", async () => {
+    const bridge = managed();
+    const startSignIn = vi.spyOn(bridge, "startAgentSignIn");
+    bridge.getConnectStatus = async (vmId) => ({
+      vmId,
+      connectEnabled: false,
+      agents: [
+        { provider: "claude", source: "dashboard", needsSignIn: false },
+        { provider: "codex", source: "none", needsSignIn: true },
+      ],
+      login: null,
+    });
+    await openDetails(bridge);
+
+    expect(await screen.findByRole("button", { name: "Sign in to Codex" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Sign in to Claude" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Sign in to Codex" }));
+    expect(startSignIn).toHaveBeenCalledWith("vm-calm-otter", "codex");
+  });
+
+  it("shows errors for non-cancellation failures and suppresses cancellation alerts", async () => {
+    const bridge = managed();
+    bridge.enableT3Connect = () => Promise.reject("T3 Connect setup failed");
+    await openDetails(bridge);
+    const toggle = (await screen.findByRole("switch", { name: "T3 Connect" })) as HTMLInputElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    await userEvent.click(toggle);
+    expect((await screen.findByRole("alert")).textContent).toContain("T3 Connect setup failed");
+
+    bridge.enableT3Connect = () => Promise.reject("the sign-in was cancelled");
+    await userEvent.click(toggle);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+});

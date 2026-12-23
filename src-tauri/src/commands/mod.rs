@@ -1,6 +1,7 @@
 //! What the UI can call, one module per feature. A new feature adds its module here and its
 //! commands to `handler`.
 
+mod connect;
 mod fleet;
 mod idle_nudge;
 mod idle_policy;
@@ -62,6 +63,11 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         t3::open_in_t3_code,
         t3::wake_and_refresh,
         t3::dismiss_t3_removal,
+        connect::get_connect_status,
+        connect::enable_t3_connect,
+        connect::disable_t3_connect,
+        connect::start_agent_sign_in,
+        connect::cancel_sign_in,
         launchers::detect_launchers,
         launchers::launch_bruny_desktop,
         launchers::launch_terminal,

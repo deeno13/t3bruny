@@ -3,6 +3,7 @@ pub mod bruny;
 pub mod catalog;
 pub mod clock;
 mod commands;
+pub mod connect;
 pub mod contracts;
 pub mod cost;
 pub mod events;

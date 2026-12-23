@@ -62,6 +62,7 @@ pub fn run() {
             // keep its machine from pausing.
             tauri::RunEvent::Exit => {
                 let app = handle.state::<Arc<App>>();
+                app.connect.cancel_all();
                 app.proxies.stop_all();
                 app.transport.close_all();
             }
