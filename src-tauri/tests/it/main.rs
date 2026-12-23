@@ -16,4 +16,6 @@ mod proxy;
 mod rest;
 mod support;
 #[cfg(unix)]
+mod sync;
+#[cfg(unix)]
 mod transport;

@@ -222,6 +222,20 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
       const known = topics.fleet.machines.find((m) => m.id === id)?.localPort;
       change(id, { localPort: known ?? 42702, t3ServerVersion: topics.provisioning.desktopVersion });
     },
+    pushFolder: async (vmId, _localPath, remotePath) => ({
+      vmName: named(vmId),
+      remotePath: remotePath?.trim() || "~/sync",
+      fileCount: 3,
+      excludedCount: 2,
+      skippedSymlinks: 0,
+      output: "",
+    }),
+    pullFolder: async (vmId, remotePath, localPath) => ({
+      vmName: named(vmId),
+      remotePath,
+      localPath,
+      output: "",
+    }),
     watchVmMetrics: async (vmId) => (vmId && topics.telemetry?.vmId === vmId ? topics.telemetry : null),
     getActivity: async (vmId, limit = 30) =>
       DEFAULT_ACTIVITY.filter((item) => !vmId || item.targetId === vmId).slice(0, limit),

@@ -7,6 +7,7 @@ mod port_links;
 mod provision;
 mod settings;
 mod setup;
+mod sync;
 mod telemetry;
 
 pub use settings::apply_launch_at_login;
@@ -46,6 +47,8 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         provision::create_machine,
         provision::enable_t3_code,
         provision::get_provisioning,
+        sync::push_folder,
+        sync::pull_folder,
         telemetry::get_vm_metrics,
         telemetry::watch_vm_metrics,
         telemetry::get_activity,

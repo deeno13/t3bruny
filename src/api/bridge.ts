@@ -11,6 +11,8 @@ import type {
   PauseOutcome,
   PortLink,
   Provisioning,
+  PullResult,
+  PushResult,
   Settings,
   Setup,
 } from "../types";
@@ -54,6 +56,13 @@ export interface Bridge {
   createMachine(machine: NewMachine): Promise<{ id: string; name: string }>;
   /** Only `switchVersion` replaces a T3 server with an older one. How it goes is in `provisioning`. */
   enableT3Code(vmId: string, switchVersion: boolean): Promise<void>;
+  pushFolder(
+    vmId: string,
+    localPath: string,
+    remotePath: string | null,
+    extraExcludes: string[],
+  ): Promise<PushResult>;
+  pullFolder(vmId: string, remotePath: string, localPath: string): Promise<PullResult>;
   watchVmMetrics(vmId: string | null): Promise<MetricsSnapshot | null>;
   getActivity(vmId?: string | null, limit?: number): Promise<ActivityItem[]>;
 }

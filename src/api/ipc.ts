@@ -40,6 +40,10 @@ export const ipc: Bridge = {
   getCatalog: () => invoke("get_catalog"),
   createMachine: (machine) => invoke("create_machine", { machine }),
   enableT3Code: (vmId, switchVersion) => invoke("enable_t3_code", { vmId, switchVersion }),
+  pushFolder: (vmId, localPath, remotePath, extraExcludes) =>
+    invoke("push_folder", { vmId, localPath, remotePath, extraExcludes }),
+  pullFolder: (vmId, remotePath, localPath) =>
+    invoke("pull_folder", { vmId, remotePath, localPath }),
   watchVmMetrics: (vmId) => invoke("watch_vm_metrics", { vmId }),
   getActivity: (vmId = null, limit = 30) => invoke("get_activity", { vmId, limit }),
 };
