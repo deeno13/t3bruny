@@ -24,6 +24,14 @@ export const DEFAULT_SETTINGS: Settings = {
     sshConfigConsentGranted: false,
   },
   mcpPort: 42699,
+  workerPool: {
+    enabled: false,
+    lockHost: "",
+    workers: ["worker-01", "worker-02"],
+    goldenSnapshot: "dev-golden",
+    maxVms: 3,
+    leaseTtlSecs: 7200,
+  },
 };
 
 export function mockMachine(machine: Partial<Machine> & { name: string }): Machine {
@@ -327,5 +335,18 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
       send("settings", { ...topics.settings, mcpPort: port });
       return mcp;
     },
+    poolStatus: async () => {
+      const { enabled, workers } = topics.settings.workerPool;
+      return {
+        enabled,
+        brunyPoolDetected: false,
+        source: enabled ? "local" : null,
+        usingFallback: false,
+        workers: enabled ? workers.map((name) => ({ name, lease: null })) : [],
+      };
+    },
+    poolAcquire: async (worker) => ({ kind: "acquired", worker: worker ?? "worker-01" }),
+    poolRelease: async (worker) => ({ kind: "released", worker }),
+    poolForceUnlock: async (worker) => ({ kind: "released", worker }),
   };
 }

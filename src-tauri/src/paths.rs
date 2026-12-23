@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 const APP_DIR: &str = "dev.t3bruny.app";
+/// Where `bruny-pool` keeps its Leases, below the home directory.
+const POOL_LOCK_DIR: &str = ".cache/bruny-pool/locks";
 
 #[derive(Clone, Debug)]
 pub struct AppPaths {
@@ -13,6 +15,7 @@ pub struct AppPaths {
     config_dir: PathBuf,
     cli_dirs: Vec<PathBuf>,
     t3_bin: PathBuf,
+    pool_lock_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -34,6 +37,7 @@ impl AppPaths {
                 "/opt/homebrew/bin".into(),
             ],
             t3_bin: home.join(".t3/bin"),
+            pool_lock_dir: home.join(POOL_LOCK_DIR),
         })
     }
 
@@ -46,6 +50,7 @@ impl AppPaths {
             config_dir: root.join("Application Support"),
             cli_dirs: vec![root.join("bin")],
             t3_bin: root.join(".t3/bin"),
+            pool_lock_dir: root.join(POOL_LOCK_DIR),
         }
     }
 
@@ -91,6 +96,11 @@ impl AppPaths {
     /// `~/.config/bruny/config.json` on Linux. One inside WSL is read through `wsl.exe` instead.
     pub fn bruny_cli_config(&self) -> PathBuf {
         self.config_dir.join("bruny").join("config.json")
+    }
+
+    /// The Worker Pool's Leases on this computer, shared with `bruny-pool` (ADR-0005).
+    pub fn pool_lock_dir(&self) -> &Path {
+        &self.pool_lock_dir
     }
 
     /// Where the `bruny` installer puts the CLI. GUI apps don't inherit the shell's `PATH`.

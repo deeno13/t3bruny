@@ -58,4 +58,10 @@ export const ipc: Bridge = {
   getMcpStatus: () => invoke("get_mcp_status"),
   registerMcpClient: (client) => invoke("register_mcp_client", { client }),
   setMcpPort: (port) => invoke("set_mcp_port", { port }),
+  poolStatus: () => invoke("pool_status"),
+  poolAcquire: (worker, label, confirmLocalFallback) =>
+    invoke("pool_acquire", { worker, label, confirmLocalFallback }),
+  poolRelease: (worker, force, confirmLocalFallback) =>
+    invoke("pool_release", { worker, force, confirmLocalFallback }),
+  poolForceUnlock: (worker, confirmed) => invoke("pool_force_unlock", { worker, confirmed }),
 };

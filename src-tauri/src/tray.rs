@@ -4,9 +4,9 @@ use crate::app::App;
 use crate::bruny::AuthEnv;
 use crate::clock::SystemClock;
 use crate::commands;
-use crate::contracts::NoPoolLeaseGuard;
 use crate::mcp::McpServer;
 use crate::paths::AppPaths;
+use crate::worker_pool::WorkerPoolLeaseGuard;
 use std::sync::Arc;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
@@ -72,13 +72,15 @@ fn start_app(handle: &AppHandle) -> anyhow::Result<()> {
     let emit = Box::new(move |topic: &'static str, value| {
         let _ = ui.emit(topic, value);
     });
+    let leases = Arc::new(WorkerPoolLeaseGuard::default());
     let app = App::new(
         AppPaths::for_user()?,
         AuthEnv::from_process(),
         Arc::new(SystemClock),
-        Arc::new(NoPoolLeaseGuard),
+        leases.clone(),
         emit,
     )?;
+    leases.bind(&app);
     // Again on every launch: the app may have moved since.
     if app.settings().launch_at_login
         && let Err(e) = commands::apply_launch_at_login(handle, true)

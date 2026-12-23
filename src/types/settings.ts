@@ -18,10 +18,21 @@ export interface LauncherSettings {
   sshConfigConsentGranted: boolean;
 }
 
+export interface WorkerPoolSettings {
+  enabled: boolean;
+  /** The SSH host that keeps the Leases; empty means this computer. */
+  lockHost: string;
+  workers: string[];
+  goldenSnapshot: string;
+  maxVms: number;
+  leaseTtlSecs: number;
+}
+
 export interface Settings {
   launchAtLogin: boolean;
   billing: BillingSettings;
   launchers: LauncherSettings;
   planTier: PlanTierOverride;
   mcpPort: number;
+  workerPool: WorkerPoolSettings;
 }

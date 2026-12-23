@@ -24,3 +24,5 @@ mod support;
 mod sync;
 #[cfg(unix)]
 mod transport;
+#[cfg(unix)]
+mod worker_pool;

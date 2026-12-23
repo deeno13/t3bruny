@@ -896,3 +896,46 @@ dialog::backdrop {
   gap: 6px;
   font-variant-numeric: tabular-nums;
 }
+
+.panel [role="alert"] {
+  padding: 0;
+}
+
+.setting-row input[type="text"] {
+  width: 160px;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--field);
+}
+
+.pool-lease {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 16px;
+  font-size: 12px;
+}
+
+.pool-lease dt {
+  color: var(--muted);
+}
+
+.pool-lease dd {
+  text-align: end;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.pool-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.pool-actions input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--field);
+}

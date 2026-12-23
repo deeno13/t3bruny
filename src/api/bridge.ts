@@ -14,6 +14,8 @@ import type {
   NewMachine,
   PauseAllSummary,
   PauseOutcome,
+  PoolOutcome,
+  PoolStatus,
   PortLink,
   Provisioning,
   PullResult,
@@ -83,6 +85,11 @@ export interface Bridge {
   getMcpStatus(): Promise<McpStatus>;
   registerMcpClient(client: McpClient): Promise<McpStatus>;
   setMcpPort(port: number): Promise<McpStatus>;
+
+  poolStatus(): Promise<PoolStatus>;
+  poolAcquire(worker: string | null, label: string | null, confirmLocalFallback: boolean): Promise<PoolOutcome>;
+  poolRelease(worker: string, force: boolean, confirmLocalFallback: boolean): Promise<PoolOutcome>;
+  poolForceUnlock(worker: string, confirmed: boolean): Promise<PoolOutcome>;
 }
 
 const BridgeContext = createContext<Bridge | null>(null);

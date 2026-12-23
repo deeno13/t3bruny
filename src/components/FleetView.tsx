@@ -6,6 +6,7 @@ import { Disclaimer } from "./Disclaimer";
 import { Header } from "./Header";
 import { PauseAll } from "./PauseAll";
 import { PowerBadge } from "./PowerBadge";
+import { WorkerPoolBanner } from "./WorkerPoolBanner";
 
 const byName = (a: Machine, b: Machine) => a.name.localeCompare(b.name, undefined, { numeric: true });
 
@@ -45,6 +46,7 @@ export function FleetView({ fleet, onOpen, onNew, onSettings }: Props) {
       <main>
         {fleet?.error && <p role="alert">{fleet.error}</p>}
         <CleanupWarnings names={fleet?.cleanupWarnings ?? []} />
+        <WorkerPoolBanner />
         {problems.map((problem) => (
           <p key={problem} role="alert">
             {problem}

@@ -88,6 +88,7 @@ pub struct Settings {
     pub plan_tier: PlanTierOverride,
     /// The loopback port of the embedded MCP server.
     pub mcp_port: u16,
+    pub worker_pool: WorkerPoolSettings,
 }
 
 impl Default for Settings {
@@ -98,6 +99,34 @@ impl Default for Settings {
             launchers: LauncherSettings::default(),
             plan_tier: PlanTierOverride::default(),
             mcp_port: crate::mcp::DEFAULT_PORT,
+            worker_pool: WorkerPoolSettings::default(),
+        }
+    }
+}
+
+/// The opt-in Worker Pool (ADR-0005).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkerPoolSettings {
+    pub enabled: bool,
+    /// The SSH host that keeps the Leases; empty means this computer.
+    pub lock_host: String,
+    /// Names of the persistent Workers.
+    pub workers: Vec<String>,
+    pub golden_snapshot: String,
+    pub max_vms: u32,
+    pub lease_ttl_secs: u64,
+}
+
+impl Default for WorkerPoolSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lock_host: String::new(),
+            workers: vec!["worker-01".to_owned(), "worker-02".to_owned()],
+            golden_snapshot: "dev-golden".to_owned(),
+            max_vms: 3,
+            lease_ttl_secs: 7200,
         }
     }
 }
@@ -189,6 +218,9 @@ pub struct State {
     pub pending_deletes: BTreeMap<String, PendingDelete>,
     /// By VM id.
     pub stay_awake: BTreeMap<String, StayAwakeEntry>,
+    /// The `owner` of this install's Leases, made once. Kept out of `settings`, which the UI
+    /// writes back whole.
+    pub pool_owner: Option<String>,
 }
 
 impl State {

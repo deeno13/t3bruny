@@ -23,5 +23,6 @@ pub mod sync;
 pub mod telemetry;
 pub mod transport;
 mod tray;
+pub mod worker_pool;
 
 pub use tray::run;

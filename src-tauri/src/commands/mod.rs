@@ -12,6 +12,7 @@ mod settings;
 mod setup;
 mod sync;
 mod telemetry;
+mod worker_pool;
 
 pub use settings::apply_launch_at_login;
 
@@ -67,5 +68,9 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         mcp::get_mcp_status,
         mcp::register_mcp_client,
         mcp::set_mcp_port,
+        worker_pool::pool_status,
+        worker_pool::pool_acquire,
+        worker_pool::pool_release,
+        worker_pool::pool_force_unlock,
     ]
 }

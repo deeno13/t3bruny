@@ -98,7 +98,7 @@ pub struct App {
     /// Process/URL launcher hooks for developer launchers.
     pub launchers: LauncherHost,
     pub(crate) idle_policy: IdlePolicy,
-    env: AuthEnv,
+    pub(crate) env: AuthEnv,
     /// Held while looking for the CLI and credentials, so that happens once at a time.
     connection: tokio::sync::Mutex<Connection>,
     fleet: Mutex<Fleet>,
