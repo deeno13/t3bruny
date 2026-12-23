@@ -1,0 +1,19 @@
+# Third-Party Attribution & Disclaimer
+
+## Upstream Attribution
+
+`t3bruny` adapts the sleep-aware T3 Code proxy architecture and Tauri v2 tray/desktop
+plumbing originally created by Pau Kraft in `paukraft/t3boat` (MIT License):
+
+- Upstream repository: https://github.com/paukraft/t3boat
+- Upstream reference commit: `5a6d2c0d02850fef7ee780d3dbb3d800dfe862d8`
+
+Pau Kraft's original copyright notice (`Copyright (c) 2026 Pau Kraft`) and MIT license
+terms from `paukraft/t3boat` are preserved verbatim in `LICENSE`. Release bundles for
+macOS, Windows, and Linux must include both `LICENSE` and `NOTICE`.
+
+## Non-Affiliation Disclaimer
+
+**Unofficial project.** `t3bruny` is not affiliated with, sponsored by, or endorsed by
+T3 Code, Bruny, Maideasy Sdn. Bhd., Boat, or t3boat. All product names, logos, and
+trademarks are the property of their respective owners.

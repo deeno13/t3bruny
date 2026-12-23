@@ -1,0 +1,31 @@
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Dependencies & frontend builds
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Rust & Tauri builds
+/target/
+/src-tauri/target/
+/src-tauri/gen/schemas/
+
+# Secrets & local runtime configs (never commit)
+.env
+.env.*
+*.key
+*.pem
+*.p12
+credentials.yml.enc
+config.local.json
+
+# Scratch & logs
+*.log
+.scratch/
