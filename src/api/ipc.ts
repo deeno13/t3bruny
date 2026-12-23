@@ -33,6 +33,12 @@ export const ipc: Bridge = {
     invoke("set_port_link_public", { vmName, portOrId, public: isPublic, confirmed }),
   renamePortLink: (vmName, portOrId, subdomain) =>
     invoke("rename_port_link", { vmName, portOrId, subdomain }),
+  listSnapshots: () => invoke("list_snapshots"),
+  createSnapshot: (vmId, name, description) => invoke("create_snapshot", { vmId, name, description }),
+  forkFromMachine: (vmId, options) => invoke("fork_from_machine", { vmId, ...options }),
+  forkFromSnapshot: (snapshotName, options) => invoke("fork_from_snapshot", { snapshotName, ...options }),
+  restoreSnapshot: (vmId, snapshotName, confirmed) =>
+    invoke("restore_snapshot", { vmId, snapshotName, confirmed }),
   wakeMachine: (vmId) => invoke("wake_machine", { vmId }),
   pauseMachine: (vmId, includeForeignLeased) => invoke("pause_machine", { vmId, includeForeignLeased }),
   pauseAll: (includeForeignLeased) => invoke("pause_all", { includeForeignLeased }),

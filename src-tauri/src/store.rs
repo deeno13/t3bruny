@@ -227,12 +227,15 @@ pub struct State {
     /// The `owner` of this install's Leases, made once. Kept out of `settings`, which the UI
     /// writes back whole.
     pub pool_owner: Option<String>,
+    /// VM ids of forks not yet given a T3 identity of their own.
+    pub pending_forks: BTreeSet<String>,
 }
 
 impl State {
     /// Forgets the machine and retires its port.
     pub fn forget_machine(&mut self, vm_id: &str) {
         self.stay_awake.remove(vm_id);
+        self.pending_forks.remove(vm_id);
         if let Some(record) = self.machines.remove(vm_id) {
             self.retired_ports.insert(record.local_port);
         }

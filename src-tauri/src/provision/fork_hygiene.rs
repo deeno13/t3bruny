@@ -11,9 +11,11 @@ impl App {
     /// token and host keys that are known here. Adoption ends with it, and so does making a fork,
     /// with `is_fork`: its original may be a machine this app does not know. The turns a fork
     /// copied are cut off; without `is_fork` a server at work is left alone, which is an error.
+    /// A fork made here counts as one however it gets here, until this has succeeded.
     pub async fn ensure_unique_t3_identity(&self, vm: &Vm, is_fork: bool) -> Result<()> {
         let cli = self.cli().await.context("The bruny CLI is not installed")?;
         let remote = RemoteT3::new(&cli, vm);
+        let is_fork = is_fork || self.is_pending_fork(&vm.id);
         // Two forks of one machine could otherwise both pass as the original.
         let _identity = self.provisioning.identity.lock().await;
         let found = remote.probe().await?;
@@ -50,6 +52,14 @@ impl App {
             Some(token) => token,
             None => remote.token().await?,
         };
-        self.save_t3_server(&vm.id, &vm.name, &server, token)
+        self.save_t3_server(&vm.id, &vm.name, &server, token)?;
+        self.store.update(|state| {
+            state.pending_forks.remove(&vm.id);
+            Ok(())
+        })
+    }
+
+    pub(super) fn is_pending_fork(&self, vm_id: &str) -> bool {
+        self.store.read(|state| state.pending_forks.contains(vm_id))
     }
 }

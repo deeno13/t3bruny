@@ -99,21 +99,34 @@ impl ProxyManager {
     /// when it is deleted.
     pub async fn stop(&self, vm_id: &str) {
         let _changing = self.changing.lock().await;
-        let running = self.running.lock().unwrap().remove(vm_id);
-        if let Some(Running {
-            machine,
-            mut server,
-        }) = running
-        {
-            machine.stop();
-            let ended = tokio::time::timeout(STOP_TIMEOUT, &mut server).await;
-            if ended.is_err() {
-                server.abort();
-            }
+        if let Some(machine) = self.halt(vm_id).await {
             machine.recordings.delete();
             machine.queue.delete();
         }
         self.context.transport.close_tunnel(vm_id).await;
+    }
+
+    /// Stops the proxy until `start`, keeping the queued messages. False if it did not run.
+    pub async fn suspend(&self, vm_id: &str) -> bool {
+        let _changing = self.changing.lock().await;
+        let ran = self.halt(vm_id).await.is_some();
+        self.context.transport.close_tunnel(vm_id).await;
+        ran
+    }
+
+    /// Ends the machine's proxy, if it runs. The caller holds `changing`.
+    async fn halt(&self, vm_id: &str) -> Option<Arc<ProxyMachine>> {
+        let running = self.running.lock().unwrap().remove(vm_id);
+        let Running {
+            machine,
+            mut server,
+        } = running?;
+        machine.stop();
+        let ended = tokio::time::timeout(STOP_TIMEOUT, &mut server).await;
+        if ended.is_err() {
+            server.abort();
+        }
+        Some(machine)
     }
 
     /// Stops every proxy without waiting, for when the app quits.

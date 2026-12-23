@@ -25,6 +25,8 @@ mod proxy;
 #[cfg(unix)]
 mod proxy_cache;
 mod rest;
+#[cfg(unix)]
+mod snapshots;
 mod support;
 #[cfg(unix)]
 mod sync;

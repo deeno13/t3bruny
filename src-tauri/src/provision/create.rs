@@ -54,18 +54,23 @@ impl App {
         let machine = order(&cli, &new).await?;
         self.refresh_fleet().await;
         if new.enable_t3_code {
-            let (app, vm_id) = (self.clone(), machine.id.clone());
-            tokio::spawn(async move {
-                let work = async {
-                    app.wait_until_reachable(&vm_id, &cli).await?;
-                    app.adopt(&vm_id, false).await
-                };
-                if let Err(e) = app.provisioning(&vm_id, Step::Starting, work).await {
-                    tracing::warn!("could not set up T3 Code on {vm_id}: {e:#}");
-                }
-            });
+            self.enable_t3_code_once_reachable(machine.id.clone(), cli);
         }
         Ok(machine)
+    }
+
+    /// Sets T3 Code up on a new machine in the background.
+    pub(crate) fn enable_t3_code_once_reachable(self: &Arc<Self>, vm_id: String, cli: BrunyCli) {
+        let app = self.clone();
+        tokio::spawn(async move {
+            let work = async {
+                app.wait_until_reachable(&vm_id, &cli).await?;
+                app.adopt(&vm_id, false).await
+            };
+            if let Err(e) = app.provisioning(&vm_id, Step::Starting, work).await {
+                tracing::warn!("could not set up T3 Code on {vm_id}: {e:#}");
+            }
+        });
     }
 
     /// Waits until a new machine runs and takes commands.

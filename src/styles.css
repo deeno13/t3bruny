@@ -984,3 +984,22 @@ dialog::backdrop {
   width: auto;
   accent-color: var(--accent);
 }
+
+.snapshot-actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
+
+.confirm label input:not([type="checkbox"]) {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--field);
+}
+
+.confirm .warning {
+  color: var(--danger);
+}

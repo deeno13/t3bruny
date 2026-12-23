@@ -20,6 +20,7 @@ pub mod projects;
 pub mod provision;
 pub mod proxy;
 pub mod reaper;
+pub mod snapshots;
 pub mod store;
 pub mod sync;
 pub mod telemetry;

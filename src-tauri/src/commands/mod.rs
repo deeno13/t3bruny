@@ -12,6 +12,7 @@ mod projects;
 mod provision;
 mod settings;
 mod setup;
+mod snapshots;
 mod sync;
 mod telemetry;
 mod worker_pool;
@@ -79,5 +80,10 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         worker_pool::pool_acquire,
         worker_pool::pool_release,
         worker_pool::pool_force_unlock,
+        snapshots::list_snapshots,
+        snapshots::create_snapshot,
+        snapshots::fork_from_machine,
+        snapshots::fork_from_snapshot,
+        snapshots::restore_snapshot,
     ]
 }

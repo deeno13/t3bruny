@@ -83,7 +83,8 @@ impl App {
             record.t3_server_version.as_deref(),
             false,
         );
-        if desktop.is_none() || target == Target::Keep {
+        // No version is recorded after a restore: everything is then checked again.
+        if record.t3_server_version.is_some() && (desktop.is_none() || target == Target::Keep) {
             return;
         }
         if let Err(e) = self.enable_t3_code(vm_id, false).await {
@@ -188,7 +189,8 @@ impl App {
             remote.stage(version).await?;
             found = remote.probe().await?;
         }
-        let may_restart = !found.is_working();
+        // The turns a fork copied are cut off anyway.
+        let may_restart = self.is_pending_fork(vm_id) || !found.is_working();
         if !may_restart && target != Target::Keep {
             ensure!(
                 !switch_version,
@@ -239,6 +241,11 @@ impl App {
                 .get_mut(vm_id)
                 .context("the Machine was deleted")?;
             record.cache_stale |= !same && before.environment_id.is_some();
+            // What the proxy kept of another server would get this one refused.
+            if before.environment_id.as_ref() != Some(&server.environment_id) {
+                record.proxy.descriptor = None;
+                record.proxy.auth_session = None;
+            }
             record.environment_id = Some(server.environment_id.clone());
             record.t3_server_version = Some(server.server_version.clone());
             record.proxy.upstream_token = Some(token.0.clone());

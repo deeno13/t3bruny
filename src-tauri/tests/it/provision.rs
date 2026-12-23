@@ -17,7 +17,7 @@ use t3bruny_lib::provision::NewMachine;
 use t3bruny_lib::store::MachineRecord;
 
 const OLD: &str = "0.1.17";
-const DESKTOP: &str = "0.1.18-nightly.20261223.6670";
+pub(crate) const DESKTOP: &str = "0.1.18-nightly.20261223.6670";
 const NEWER: &str = "0.1.18-nightly.20261224.10001";
 
 /// `exec` runs in the machine's folder, which a machine must have to be reached.
@@ -26,6 +26,9 @@ const BRUNY: &str = r#"
     echo "$*" | head -n 1 >> "$root/bruny.log"
     case "$1" in
     create) cat "$root/created.json" ;;
+    snapshot) cat "$root/snapshot-$2.json" ;;
+    fork) cat "$root/forked.json" ;;
+    restore) [ ! -e "$root/restore-fails" ] || { echo "no such snapshot" >&2; exit 1; } ;;
     exec)
         [ "$2" = --no-wake ] && [ "$4" = -- ] || exit 64
         export M="$root/machines/$3"
@@ -92,17 +95,17 @@ const SUDO: &str = r#"
     *) exit 1 ;;
     esac"#;
 
-struct Desktop {
-    bruny: MockBruny,
-    root: tempfile::TempDir,
-    clock: Arc<FakeClock>,
-    app: Arc<App>,
+pub(crate) struct Desktop {
+    pub(crate) bruny: MockBruny,
+    pub(crate) root: tempfile::TempDir,
+    pub(crate) clock: Arc<FakeClock>,
+    pub(crate) app: Arc<App>,
     /// What the UI was told of `provisioning`.
     told: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Desktop {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let bruny = MockBruny::start().await;
         let root = tempfile::tempdir().unwrap();
         let paths = AppPaths::under(root.path());
@@ -143,7 +146,7 @@ impl Desktop {
     }
 
     /// A running machine with nothing of T3 Code.
-    fn plain(&self, id: &str, name: &str) -> Machine {
+    pub(crate) fn plain(&self, id: &str, name: &str) -> Machine {
         self.bruny
             .on(&format!("/v1/vms/{id}"), 200, vm(id, name, "running"));
         let dir = self.root.path().join("machines").join(name);
@@ -181,7 +184,13 @@ impl Desktop {
     }
 
     /// A running machine whose T3 server someone set up by hand, open to the network.
-    fn with_t3(&self, id: &str, name: &str, version: &str, environment_id: &str) -> Machine {
+    pub(crate) fn with_t3(
+        &self,
+        id: &str,
+        name: &str,
+        version: &str,
+        environment_id: &str,
+    ) -> Machine {
         let machine = self.plain(id, name);
         fake_executable(&machine.dir.join("home/.local/bin/t3"), T3);
         for (file, contents) in [
@@ -199,24 +208,24 @@ impl Desktop {
         machine
     }
 
-    fn record(&self, vm_id: &str) -> MachineRecord {
+    pub(crate) fn record(&self, vm_id: &str) -> MachineRecord {
         self.app.store.read(|state| state.machines[vm_id].clone())
     }
 
-    fn token(&self, vm_id: &str) -> String {
+    pub(crate) fn token(&self, vm_id: &str) -> String {
         self.record(vm_id).upstream_token.unwrap().0
     }
 
-    fn bruny_log(&self) -> String {
+    pub(crate) fn bruny_log(&self) -> String {
         std::fs::read_to_string(self.root.path().join("bruny.log")).unwrap_or_default()
     }
 
-    fn known_hosts(&self) -> String {
+    pub(crate) fn known_hosts(&self) -> String {
         std::fs::read_to_string(self.app.transport.identity.known_hosts_file()).unwrap()
     }
 
     /// Puts a recording in the cache and answers whether one is there.
-    fn recording(&self, vm_id: &str) -> PathBuf {
+    pub(crate) fn recording(&self, vm_id: &str) -> PathBuf {
         let file = AppPaths::under(self.root.path())
             .recordings_dir(vm_id)
             .join("shell.json");
@@ -226,27 +235,27 @@ impl Desktop {
     }
 }
 
-struct Machine {
-    vm: Vm,
-    dir: PathBuf,
+pub(crate) struct Machine {
+    pub(crate) vm: Vm,
+    pub(crate) dir: PathBuf,
 }
 
 impl Machine {
-    fn write(&self, file: &str, contents: &str) {
+    pub(crate) fn write(&self, file: &str, contents: &str) {
         let file = self.dir.join(file);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, contents).unwrap();
     }
 
-    fn read(&self, file: &str) -> String {
+    pub(crate) fn read(&self, file: &str) -> String {
         std::fs::read_to_string(self.dir.join(file)).unwrap_or_default()
     }
 
-    fn has(&self, file: &str) -> bool {
+    pub(crate) fn has(&self, file: &str) -> bool {
         self.dir.join(file).exists()
     }
 
-    fn work(&self) {
+    pub(crate) fn work(&self) {
         self.write("shell", r#"{"threads":[{"id":"t","activeRunId":"run-1"}]}"#);
     }
 

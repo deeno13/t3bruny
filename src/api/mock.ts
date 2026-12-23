@@ -1,5 +1,14 @@
 import { BILLING_URL } from "../format";
-import type { ActivityItem, Catalog, Machine, McpStatus, PortLink, Settings, StayAwake } from "../types";
+import type {
+  ActivityItem,
+  Catalog,
+  Machine,
+  McpStatus,
+  PortLink,
+  Settings,
+  Snapshot,
+  StayAwake,
+} from "../types";
 import type { Bridge, Topics } from "./bridge";
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -61,6 +70,26 @@ const DEFAULT_ACTIVITY: ActivityItem[] = [
     targetType: "vm",
     targetId: "vm-calm-otter",
     createdAt: "2026-12-23T08:00:00Z",
+  },
+];
+
+const DEFAULT_SNAPSHOTS: Snapshot[] = [
+  {
+    id: "snap-golden",
+    name: "dev-golden",
+    description: "",
+    kind: "manual",
+    status: "ready",
+    region: "kul1",
+    plan: "medium-8g",
+    image: "debian-13-desktop",
+    sourceVmId: "vm-calm-otter",
+    sourceVmName: "calm-otter",
+    instant: true,
+    createdAt: "2026-12-23T08:00:00Z",
+    readyAt: "2026-12-23T08:00:10Z",
+    expiresAt: null,
+    machines: 1,
   },
 ];
 
@@ -236,6 +265,29 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
         visits: 0,
         createdAt: "2026-12-23T08:00:00Z",
       };
+    },
+    listSnapshots: async () => DEFAULT_SNAPSHOTS,
+    createSnapshot: async (vmId, name, description) => ({
+      id: "snap-new",
+      name: name ?? `${named(vmId)}-snapshot`,
+      description: description ?? "",
+      kind: "manual",
+      status: "ready",
+      region: "kul1",
+      plan: "medium-8g",
+      image: "debian-13-desktop",
+      sourceVmId: vmId,
+      sourceVmName: named(vmId),
+      instant: true,
+      createdAt: "2026-12-23T08:00:00Z",
+      readyAt: "2026-12-23T08:00:00Z",
+      expiresAt: null,
+      machines: 0,
+    }),
+    forkFromMachine: async (_vmId, { newName }) => [{ id: "vm-fork", name: newName ?? "swift-ibis" }],
+    forkFromSnapshot: async (_snapshot, { newName }) => [{ id: "vm-fork", name: newName ?? "swift-ibis" }],
+    restoreSnapshot: async (_vmId, _snapshot, confirmed) => {
+      if (!confirmed) throw new Error("Restoring a Snapshot needs confirmation");
     },
     wakeMachine: async (id) => change(id, { powerState: "running", status: "running" }),
     pauseMachine: async (id) => {
