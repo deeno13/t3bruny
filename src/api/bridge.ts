@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState } from "react";
-import type { Fleet, Settings, Setup } from "../types";
+import type { Fleet, PortLink, Settings, Setup } from "../types";
 
 /** What the backend sends whenever it changes. */
 export interface Topics {
@@ -19,6 +19,11 @@ export interface Bridge {
   refreshFleet(): Promise<void>;
   updateSettings(settings: Settings): Promise<void>;
   openUrl(url: string): Promise<void>;
+  listPortLinks(vmName: string): Promise<PortLink[]>;
+  createPortLink(vmName: string, port: number): Promise<PortLink>;
+  deletePortLink(vmName: string, portOrId: string): Promise<void>;
+  setPortLinkPublic(vmName: string, portOrId: string, isPublic: boolean, confirmed: boolean): Promise<PortLink>;
+  renamePortLink(vmName: string, portOrId: string, subdomain: string): Promise<PortLink>;
 }
 
 const BridgeContext = createContext<Bridge | null>(null);

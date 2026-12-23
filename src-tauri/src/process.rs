@@ -55,16 +55,44 @@ pub async fn run(mut cmd: Command, input: &str, timeout: Duration) -> Result<Str
     }))
 }
 
-/// Replaces every Bruny API key in `text`.
+/// Replaces every Bruny API key and Port Link `_token=` value in `text`.
 pub fn redact(text: &str) -> String {
-    let mut parts = text.split("abx_");
-    let mut out = parts.next().unwrap_or_default().to_owned();
-    for part in parts {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("abx_") {
+        out.push_str(&rest[..idx]);
         out.push_str("abx_[redacted]");
-        out.push_str(
-            part.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
-        );
+        rest = rest[idx + 4..]
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     }
+    out.push_str(rest);
+    redact_query_token(&out)
+}
+
+fn redact_query_token(text: &str) -> String {
+    let needle = "_token=";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(needle) {
+        let prev = rest[..idx].chars().next_back();
+        let at_boundary = !matches!(prev, Some(c) if c.is_ascii_alphanumeric() || c == '_');
+        if !at_boundary {
+            out.push_str(&rest[..idx + needle.len()]);
+            rest = &rest[idx + needle.len()..];
+            continue;
+        }
+        out.push_str(&rest[..idx + needle.len()]);
+        out.push_str("[REDACTED]");
+        let after = &rest[idx + needle.len()..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '&' | '#' | '"' | '\'' | ')' | '>' | ']' | ',' | ';')
+            })
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
     out
 }
 
@@ -81,6 +109,28 @@ mod tests {
         assert_eq!(redact("no key"), "no key");
     }
 
+    #[test]
+    fn redacts_every_query_token() {
+        assert_eq!(
+            redact("https://calm-otter-7k2q.bruny.link?_token=secret_123-abc"),
+            "https://calm-otter-7k2q.bruny.link?_token=[REDACTED]"
+        );
+        assert_eq!(
+            redact("https://a.bruny.link?foo=1&_token=s1&bar=2#frag"),
+            "https://a.bruny.link?foo=1&_token=[REDACTED]&bar=2#frag"
+        );
+        assert_eq!(
+            redact(r#"{"url":"https://a.bruny.link?_token=tok%3D99"}"#),
+            r#"{"url":"https://a.bruny.link?_token=[REDACTED]"}"#
+        );
+        assert_eq!(
+            redact("two ?_token=one and ?_token=two."),
+            "two ?_token=[REDACTED] and ?_token=[REDACTED]"
+        );
+        assert_eq!(redact("?_token="), "?_token=[REDACTED]");
+        assert_eq!(redact("custom_token=keep"), "custom_token=keep");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn passes_input_and_hides_keys_in_errors() {
@@ -95,6 +145,17 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(failed.to_string(), "bad key abx_[redacted]");
+        let token_failed = run(
+            sh("echo failed https://a.bruny.link?_token=topsecret >&2; exit 4"),
+            "",
+            limit,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            token_failed.to_string(),
+            "failed https://a.bruny.link?_token=[REDACTED]"
+        );
         let slow = run(sh("sleep 10"), "", Duration::from_millis(50))
             .await
             .unwrap_err();

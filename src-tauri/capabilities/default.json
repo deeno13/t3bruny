@@ -8,7 +8,10 @@
     "notification:default",
     {
       "identifier": "opener:allow-open-url",
-      "allow": [{ "url": "https://app.bruny.dev/*" }]
+      "allow": [
+        { "url": "https://app.bruny.dev/*" },
+        { "url": "https://*.bruny.link/*" }
+      ]
     }
   ]
 }

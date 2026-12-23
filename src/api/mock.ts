@@ -1,4 +1,4 @@
-import type { Machine } from "../types";
+import type { Machine, PortLink } from "../types";
 import type { Bridge, Topics } from "./bridge";
 
 export function mockMachine(machine: Partial<Machine> & { name: string }): Machine {
@@ -62,5 +62,48 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
     refreshFleet: async () => {},
     updateSettings: async (settings) => send("settings", settings),
     openUrl: async () => {},
+    listPortLinks: async () => [],
+    createPortLink: async (vmName, port): Promise<PortLink> => ({
+      id: `${vmName}-${port}`,
+      vmName,
+      port,
+      url: `https://${vmName}-${port}.bruny.link?_token=mock`,
+      public: false,
+      subdomain: `${vmName}-${port}`,
+      visits: 0,
+      createdAt: "2026-12-23T08:00:00Z",
+    }),
+    deletePortLink: async () => {},
+    setPortLinkPublic: async (vmName, portOrId, isPublic, confirmed): Promise<PortLink> => {
+      if (isPublic && !confirmed) {
+        throw new Error("explicit confirmation is required before making a Port Link public");
+      }
+      const port = Number.parseInt(portOrId, 10) || 3000;
+      return {
+        id: `${vmName}-${port}`,
+        vmName,
+        port,
+        url: isPublic
+          ? `https://${vmName}-${port}.bruny.link`
+          : `https://${vmName}-${port}.bruny.link?_token=mock`,
+        public: isPublic,
+        subdomain: `${vmName}-${port}`,
+        visits: 0,
+        createdAt: "2026-12-23T08:00:00Z",
+      };
+    },
+    renamePortLink: async (vmName, portOrId, subdomain): Promise<PortLink> => {
+      const port = Number.parseInt(portOrId, 10) || 3000;
+      return {
+        id: `${vmName}-${port}`,
+        vmName,
+        port,
+        url: `https://${subdomain}.bruny.link?_token=mock`,
+        public: false,
+        subdomain,
+        visits: 0,
+        createdAt: "2026-12-23T08:00:00Z",
+      };
+    },
   };
 }

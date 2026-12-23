@@ -5,5 +5,7 @@ mod app;
 mod cli;
 mod events;
 mod live;
+#[cfg(unix)]
+mod port_links;
 mod rest;
 mod support;

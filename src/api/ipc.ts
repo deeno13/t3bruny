@@ -21,4 +21,11 @@ export const ipc: Bridge = {
   refreshFleet: () => invoke("refresh_fleet"),
   updateSettings: (settings) => invoke("update_settings", { settings }),
   openUrl: (url) => openUrl(url),
+  listPortLinks: (vmName) => invoke("list_port_links", { vmName }),
+  createPortLink: (vmName, port) => invoke("create_port_link", { vmName, port }),
+  deletePortLink: (vmName, portOrId) => invoke("delete_port_link", { vmName, portOrId }),
+  setPortLinkPublic: (vmName, portOrId, isPublic, confirmed) =>
+    invoke("set_port_link_public", { vmName, portOrId, public: isPublic, confirmed }),
+  renamePortLink: (vmName, portOrId, subdomain) =>
+    invoke("rename_port_link", { vmName, portOrId, subdomain }),
 };

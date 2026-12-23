@@ -2,6 +2,7 @@
 //! commands to `handler`.
 
 mod fleet;
+mod port_links;
 mod settings;
 mod setup;
 
@@ -10,7 +11,7 @@ pub use settings::apply_launch_at_login;
 use tauri::Wry;
 use tauri::ipc::Invoke;
 
-/// Errors reach the UI as text to show, so without API keys.
+/// Errors reach the UI as text to show, so without API keys or link tokens.
 type Reply<T = ()> = Result<T, String>;
 
 fn text(error: impl Into<anyhow::Error>) -> String {
@@ -25,6 +26,11 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         setup::sign_in,
         fleet::get_fleet,
         fleet::refresh_fleet,
+        port_links::list_port_links,
+        port_links::create_port_link,
+        port_links::delete_port_link,
+        port_links::set_port_link_public,
+        port_links::rename_port_link,
         settings::get_settings,
         settings::update_settings,
     ]
