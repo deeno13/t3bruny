@@ -1,6 +1,9 @@
+import { useState } from "react";
 import type { Fleet, Machine } from "../types";
+import { CleanupWarnings } from "./CleanupWarnings";
 import { Disclaimer } from "./Disclaimer";
 import { Header } from "./Header";
+import { PauseAll } from "./PauseAll";
 import { PowerBadge } from "./PowerBadge";
 
 const byName = (a: Machine, b: Machine) => a.name.localeCompare(b.name, undefined, { numeric: true });
@@ -12,6 +15,7 @@ interface Props {
 }
 
 export function FleetView({ fleet, onOpen, onSettings }: Props) {
+  const [problems, setProblems] = useState<string[]>([]);
   const machines = fleet?.machines.toSorted(byName) ?? [];
   const groups = [
     { label: "T3-Managed Machines", machines: machines.filter((m) => m.localPort !== null) },
@@ -21,6 +25,7 @@ export function FleetView({ fleet, onOpen, onSettings }: Props) {
   return (
     <>
       <Header title="Machines">
+        <PauseAll machines={machines} onProblems={setProblems} />
         <button type="button" className="icon-button" aria-label="Settings" onClick={onSettings}>
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="M2 5h6m4 0h2M2 11h2m4 0h6" />
@@ -31,6 +36,12 @@ export function FleetView({ fleet, onOpen, onSettings }: Props) {
       </Header>
       <main>
         {fleet?.error && <p role="alert">{fleet.error}</p>}
+        <CleanupWarnings names={fleet?.cleanupWarnings ?? []} />
+        {problems.map((problem) => (
+          <p key={problem} role="alert">
+            {problem}
+          </p>
+        ))}
         {groups.map((group) => (
           <ul key={group.label} className="machines" aria-label={group.label}>
             {group.machines.map((machine) => (

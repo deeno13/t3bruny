@@ -3,7 +3,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +14,10 @@ pub const KEY: &str = "abx_test";
 #[derive(Default)]
 struct Mock {
     answers: Mutex<HashMap<String, (u16, String)>>,
+    /// Given before `answers`, one request each.
+    next: Mutex<HashMap<String, VecDeque<(u16, String)>>>,
     requests: Mutex<Vec<String>>,
+    bodies: Mutex<Vec<(String, String)>>,
 }
 
 /// Bruny over real HTTP. It accepts only `KEY` and answers only what it was told to.
@@ -39,6 +42,20 @@ impl MockBruny {
         answers.insert(path.to_owned(), (status, body.to_string()));
     }
 
+    /// Adds an answer to give once, before the one set with `on`.
+    pub fn then(&self, path: &str, status: u16, body: Value) {
+        let mut next = self.mock.next.lock().unwrap();
+        let answers = next.entry(path.to_owned()).or_default();
+        answers.push_back((status, body.to_string()));
+    }
+
+    /// The bodies sent with `request`.
+    pub fn bodies(&self, request: &str) -> Vec<String> {
+        let bodies = self.mock.bodies.lock().unwrap();
+        let sent = bodies.iter().filter(|(r, _)| r == request);
+        sent.map(|(_, body)| body.clone()).collect()
+    }
+
     /// Requests so far, such as `GET /v1/vms`.
     pub fn requests(&self) -> Vec<String> {
         self.mock.requests.lock().unwrap().clone()
@@ -60,18 +77,28 @@ impl MockBruny {
 
 async fn answer(State(mock): State<Arc<Mock>>, request: Request) -> Response {
     let path = request.uri().path_and_query().unwrap().to_string();
-    mock.requests
-        .lock()
-        .unwrap()
-        .push(format!("{} {path}", request.method()));
+    let line = format!("{} {path}", request.method());
+    mock.requests.lock().unwrap().push(line.clone());
     let authorization = request
         .headers()
         .get("authorization")
-        .and_then(|v| v.to_str().ok());
-    if authorization != Some(&format!("Bearer {KEY}")) {
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    mock.bodies.lock().unwrap().push((line, body));
+    if authorization.as_deref() != Some(&format!("Bearer {KEY}")) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let answer = mock.answers.lock().unwrap().get(&path).cloned();
+    let once = mock
+        .next
+        .lock()
+        .unwrap()
+        .get_mut(&path)
+        .and_then(|a| a.pop_front());
+    let answer = once.or_else(|| mock.answers.lock().unwrap().get(&path).cloned());
     let (status, body) = answer.unwrap_or((404, "{}".into()));
     let status = StatusCode::from_u16(status).unwrap();
     if status == StatusCode::TOO_MANY_REQUESTS {

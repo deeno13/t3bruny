@@ -1,11 +1,12 @@
 //! The app itself, free of Tauri so tests can run it: what it is connected to, what it knows, and
 //! the polling that keeps that current.
 
-use crate::bruny::{AuthEnv, AuthSource, BrunyApiError, BrunyCli, BrunyRestClient, auth};
+use crate::bruny::{AuthEnv, AuthSource, BrunyApiError, BrunyCli, BrunyRestClient, Vm, auth};
 use crate::clock::SharedClock;
 use crate::contracts::LeaseGuard;
 use crate::events::EventsHub;
 use crate::fleet::{Fleet, FleetView};
+use crate::lifecycle::Lifecycle;
 use crate::paths::AppPaths;
 use crate::poller::{self, Cadence};
 use crate::process;
@@ -79,12 +80,14 @@ pub struct App {
     pub events: EventsHub,
     pub leases: Arc<dyn LeaseGuard>,
     pub transport: Arc<PrivateSshTunnel>,
+    /// What the lifecycle actions use beyond Bruny itself.
+    pub lifecycle: Lifecycle,
     env: AuthEnv,
     /// Held while looking for the CLI and credentials, so that happens once at a time.
     connection: tokio::sync::Mutex<Connection>,
     fleet: Mutex<Fleet>,
     /// Held during a refresh, so an older answer never replaces a newer one.
-    refreshing: tokio::sync::Mutex<()>,
+    pub(crate) refreshing: tokio::sync::Mutex<()>,
     popover_open: watch::Sender<bool>,
     emit: UiEmitter,
 }
@@ -106,6 +109,7 @@ impl App {
             events: EventsHub::default(),
             leases,
             transport: Arc::new(PrivateSshTunnel::new("ssh", identity, app.clone())),
+            lifecycle: Lifecycle::default(),
             env,
             connection: Default::default(),
             fleet: Default::default(),
@@ -120,7 +124,7 @@ impl App {
         let open = || self.popover_open.subscribe();
         let fleet = poller::run(self.clock.clone(), FLEET, open(), || self.refresh_fleet());
         let events = poller::run(self.clock.clone(), EVENTS, open(), || self.refresh_events());
-        tokio::join!(fleet, events);
+        tokio::join!(fleet, events, self.run_reaper());
     }
 
     pub fn set_popover_open(&self, open: bool) {
@@ -197,7 +201,35 @@ impl App {
 
     pub fn fleet(&self) -> FleetView {
         let fleet = self.fleet.lock().unwrap();
-        self.store.read(|state| fleet.view(&state.machines))
+        self.store.read(|state| fleet.view(state))
+    }
+
+    /// Changes what is known of one machine until the next refresh, and tells the UI.
+    pub(crate) fn update_vm(&self, vm_id: &str, change: impl FnOnce(&mut Vm)) {
+        if let Some(vm) = self
+            .fleet
+            .lock()
+            .unwrap()
+            .vms
+            .iter_mut()
+            .find(|vm| vm.id == vm_id)
+        {
+            change(vm);
+        }
+        self.emit("fleet", &self.fleet());
+    }
+
+    /// Takes a list just fetched as the fleet. The caller holds `refreshing`.
+    pub(crate) fn set_fleet(&self, vms: Vec<Vm>) {
+        *self.fleet.lock().unwrap() = Fleet {
+            vms,
+            refreshed_at: Some(self.clock.now()),
+            error: None,
+        };
+    }
+
+    pub(crate) fn cached_vms(&self) -> Vec<Vm> {
+        self.fleet.lock().unwrap().vms.clone()
     }
 
     /// Asks Bruny for the fleet, which wakes nothing. Answers how long to leave Bruny alone, if
@@ -207,12 +239,7 @@ impl App {
         let client = self.client().await?;
         let retry_after = match client.list_vms().await {
             Ok(vms) => {
-                let refreshed_at = Some(self.clock.now());
-                *self.fleet.lock().unwrap() = Fleet {
-                    vms,
-                    refreshed_at,
-                    error: None,
-                };
+                self.set_fleet(vms);
                 None
             }
             Err(e) => {
@@ -235,7 +262,7 @@ impl App {
     }
 
     /// After a 401, back to onboarding, unless another key has been picked up meanwhile.
-    async fn reject_key(&self, client: &Arc<BrunyRestClient>, error: &BrunyApiError) {
+    pub(crate) async fn reject_key(&self, client: &Arc<BrunyRestClient>, error: &BrunyApiError) {
         let mut connection = self.connection.lock().await;
         let current = connection
             .client

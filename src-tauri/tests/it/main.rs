@@ -4,6 +4,8 @@ mod app;
 #[cfg(unix)]
 mod cli;
 mod events;
+#[cfg(unix)]
+mod lifecycle;
 mod live;
 #[cfg(unix)]
 mod port_links;

@@ -1,5 +1,13 @@
 import { createContext, useContext, useEffect, useState } from "react";
-import type { Fleet, PortLink, Settings, Setup } from "../types";
+import type {
+  Fleet,
+  ForeignLease,
+  PauseAllSummary,
+  PauseOutcome,
+  PortLink,
+  Settings,
+  Setup,
+} from "../types";
 
 /** What the backend sends whenever it changes. */
 export interface Topics {
@@ -24,6 +32,14 @@ export interface Bridge {
   deletePortLink(vmName: string, portOrId: string): Promise<void>;
   setPortLinkPublic(vmName: string, portOrId: string, isPublic: boolean, confirmed: boolean): Promise<PortLink>;
   renamePortLink(vmName: string, portOrId: string, subdomain: string): Promise<PortLink>;
+
+  wakeMachine(vmId: string): Promise<void>;
+  pauseMachine(vmId: string, includeForeignLeased: boolean): Promise<PauseOutcome>;
+  pauseAll(includeForeignLeased: boolean): Promise<PauseAllSummary>;
+  /** The running machines Pause All would skip. */
+  foreignLeases(): Promise<ForeignLease[]>;
+  setDeleteLock(vmId: string, locked: boolean, confirmed: boolean): Promise<void>;
+  deleteMachine(vmId: string, confirmed: boolean): Promise<void>;
 }
 
 const BridgeContext = createContext<Bridge | null>(null);

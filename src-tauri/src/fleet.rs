@@ -1,10 +1,9 @@
 //! The unified fleet: every machine on the account, T3-Managed or Plain VM.
 
 use crate::bruny::{PowerState, Vm};
-use crate::store::MachineRecord;
+use crate::store::State;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use std::collections::BTreeMap;
 
 /// What the UI shows of the fleet.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -15,6 +14,8 @@ pub struct FleetView {
     pub refreshed_at: Option<DateTime<Utc>>,
     /// Why the latest refresh failed; the machines are then those of the one before.
     pub error: Option<String>,
+    /// Names of deleted machines Bruny still lists after 15 minutes.
+    pub cleanup_warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -43,7 +44,7 @@ pub struct Fleet {
 }
 
 impl Fleet {
-    pub fn view(&self, records: &BTreeMap<String, MachineRecord>) -> FleetView {
+    pub fn view(&self, state: &State) -> FleetView {
         let machine = |vm: &Vm| MachineView {
             id: vm.id.clone(),
             name: vm.name.clone(),
@@ -54,10 +55,22 @@ impl Fleet {
             status: vm.status.clone(),
             locked: vm.locked,
             created_at: vm.created_at,
-            local_port: records.get(&vm.id).map(|r| r.local_port),
+            local_port: state.machines.get(&vm.id).map(|r| r.local_port),
         };
         FleetView {
-            machines: self.vms.iter().map(machine).collect(),
+            // A machine being deleted has already left the fleet.
+            machines: self
+                .vms
+                .iter()
+                .filter(|vm| !state.pending_deletes.contains_key(&vm.id))
+                .map(machine)
+                .collect(),
+            cleanup_warnings: state
+                .pending_deletes
+                .values()
+                .filter(|delete| delete.warned_15m)
+                .map(|delete| delete.vm_name.clone())
+                .collect(),
             refreshed_at: self.refreshed_at,
             error: self.error.clone(),
         }

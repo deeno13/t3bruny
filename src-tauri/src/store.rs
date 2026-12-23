@@ -1,6 +1,7 @@
 //! Persistent app state: settings and T3-Managed Machines, one JSON file in the app data dir.
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -25,6 +26,26 @@ pub struct MachineRecord {
     pub name: String,
     /// The loopback port its proxy is served on. T3 Code stores it, so it never changes.
     pub local_port: u16,
+    /// The cached T3 state may be behind the machine's (ADR-0006).
+    #[serde(default)]
+    pub cache_stale: bool,
+    /// The last pause this app asked for, to tell its `pause` event from anyone else's.
+    #[serde(default)]
+    pub pause_op_id: Option<String>,
+    #[serde(default)]
+    pub paused_at: Option<DateTime<Utc>>,
+}
+
+/// A deletion the user confirmed that Bruny has not yet been seen to carry out.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDelete {
+    pub vm_id: String,
+    pub vm_name: String,
+    pub requested_at: DateTime<Utc>,
+    /// Whether the user has been told to clean up by hand.
+    #[serde(default)]
+    pub warned_15m: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -36,6 +57,17 @@ pub struct State {
     /// Ports of deleted machines, never given out again: T3 Code may still list one, and would
     /// reach a new machine there as the old one.
     pub retired_ports: BTreeSet<u16>,
+    /// By VM id.
+    pub pending_deletes: BTreeMap<String, PendingDelete>,
+}
+
+impl State {
+    /// Forgets the machine and retires its port.
+    pub fn forget_machine(&mut self, vm_id: &str) {
+        if let Some(record) = self.machines.remove(vm_id) {
+            self.retired_ports.insert(record.local_port);
+        }
+    }
 }
 
 pub struct Store {
@@ -91,6 +123,9 @@ impl Store {
                 vm_id: vm_id.to_owned(),
                 name: name.to_owned(),
                 local_port,
+                cache_stale: false,
+                pause_op_id: None,
+                paused_at: None,
             };
             state.machines.insert(vm_id.to_owned(), record.clone());
             Ok(record)
@@ -100,9 +135,7 @@ impl Store {
     /// Forgets the machine and retires its port.
     pub fn remove_machine(&self, vm_id: &str) -> Result<()> {
         self.update(|state| {
-            if let Some(record) = state.machines.remove(vm_id) {
-                state.retired_ports.insert(record.local_port);
-            }
+            state.forget_machine(vm_id);
             Ok(())
         })
     }

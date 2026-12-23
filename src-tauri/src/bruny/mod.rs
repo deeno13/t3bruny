@@ -3,8 +3,10 @@
 
 pub mod auth;
 pub mod cli;
+pub mod operations;
 pub mod rest;
 
 pub use auth::{AuthEnv, AuthSource, Credentials};
 pub use cli::BrunyCli;
+pub use operations::{Operation, VmAction};
 pub use rest::{BrunyApiError, BrunyEvent, BrunyRestClient, PowerState, Vm};

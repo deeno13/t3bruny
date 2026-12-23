@@ -48,6 +48,11 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
     send("setup", { ...topics.setup, ...change });
     return topics.setup;
   };
+  const setMachines = (machines: Machine[]) => send("fleet", { ...topics.fleet, machines });
+  const change = (id: string, to: Partial<Machine>) =>
+    setMachines(topics.fleet.machines.map((m) => (m.id === id ? { ...m, ...to } : m)));
+  const named = (id: string) => topics.fleet.machines.find((m) => m.id === id)?.name ?? id;
+  const pause = (id: string) => change(id, { powerState: "paused", status: "stopped" });
   return {
     send,
     get: async (topic) => topics[topic],
@@ -105,5 +110,18 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
         createdAt: "2026-12-23T08:00:00Z",
       };
     },
+    wakeMachine: async (id) => change(id, { powerState: "running", status: "running" }),
+    pauseMachine: async (id) => {
+      pause(id);
+      return { kind: "paused", vmName: named(id) };
+    },
+    pauseAll: async () => {
+      const awake = topics.fleet.machines.filter((m) => m.powerState === "running" || m.powerState === "waking");
+      for (const machine of awake) pause(machine.id);
+      return { paused: awake.map((m) => m.name), skippedForeign: [], failed: [] };
+    },
+    foreignLeases: async () => [],
+    setDeleteLock: async (id, locked) => change(id, { locked }),
+    deleteMachine: async (id) => setMachines(topics.fleet.machines.filter((m) => m.id !== id)),
   };
 }

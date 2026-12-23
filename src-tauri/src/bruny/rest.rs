@@ -2,7 +2,7 @@
 
 use super::auth::Credentials;
 use chrono::{DateTime, Utc};
-use reqwest::{RequestBuilder, StatusCode};
+use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -69,6 +69,31 @@ impl BrunyApiError {
             Self::RateLimited { retry_after } => *retry_after,
             _ => None,
         }
+    }
+
+    /// Whether asking again may well succeed.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::RateLimited { .. } | Self::Http(_) => true,
+            Self::Status { status, .. } => status.is_server_error(),
+            _ => false,
+        }
+    }
+
+    pub fn status(&self) -> Option<StatusCode> {
+        match self {
+            Self::Status { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// What Bruny wrote for a person to read, such as why it refused.
+    pub fn message(&self) -> Option<String> {
+        let Self::Status { body, .. } = self else {
+            return None;
+        };
+        let body: serde_json::Value = serde_json::from_str(body).ok()?;
+        Some(body["error"]["message"].as_str()?.to_owned())
     }
 }
 
@@ -158,13 +183,18 @@ impl BrunyRestClient {
     }
 
     fn get(&self, path: &str) -> RequestBuilder {
-        self.http.get(format!(
-            "{}/v1/{path}",
-            self.credentials.base_url.trim_end_matches('/')
-        ))
+        self.request(Method::GET, path)
     }
 
-    async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, BrunyApiError> {
+    pub(super) fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        let base = self.credentials.base_url.trim_end_matches('/');
+        self.http.request(method, format!("{base}/v1/{path}"))
+    }
+
+    pub(super) async fn send<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<T, BrunyApiError> {
         let response = request
             .bearer_auth(&self.credentials.api_key)
             .send()
@@ -177,6 +207,8 @@ impl BrunyRestClient {
             .map(Duration::from_secs);
         let body = response.text().await?;
         match status {
+            // Some actions answer with no body at all.
+            _ if status.is_success() && body.is_empty() => Ok(serde_json::from_str("null")?),
             _ if status.is_success() => Ok(serde_json::from_str(&body)?),
             StatusCode::UNAUTHORIZED => Err(BrunyApiError::Unauthorized),
             StatusCode::TOO_MANY_REQUESTS => Err(BrunyApiError::RateLimited { retry_after }),

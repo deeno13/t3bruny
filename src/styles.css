@@ -338,6 +338,63 @@ section + section {
   text-decoration: underline;
 }
 
+.lifecycle .actions {
+  display: flex;
+  gap: 8px;
+  padding: 10px 16px;
+}
+
+.lifecycle .actions:empty {
+  display: none;
+}
+
+.destructive {
+  color: var(--danger);
+}
+
+.confirm {
+  width: calc(100% - 32px);
+  margin: auto;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  overscroll-behavior: contain;
+}
+
+.confirm::backdrop {
+  overflow: hidden;
+  background: rgb(0 0 0 / 30%);
+  overscroll-behavior: contain;
+}
+
+.confirm > * + * {
+  margin-top: 12px;
+}
+
+.confirm p,
+.confirm li {
+  overflow-wrap: anywhere;
+}
+
+.confirm ul {
+  padding-left: 18px;
+  color: var(--danger);
+}
+
+.confirm label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.confirm .actions {
+  display: flex;
+  justify-content: end;
+  gap: 8px;
+}
+
 .disclaimer {
   padding: 8px 16px;
   border-top: 1px solid var(--line);

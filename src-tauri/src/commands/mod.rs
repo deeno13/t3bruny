@@ -2,6 +2,7 @@
 //! commands to `handler`.
 
 mod fleet;
+mod lifecycle;
 mod port_links;
 mod settings;
 mod setup;
@@ -33,5 +34,11 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         port_links::rename_port_link,
         settings::get_settings,
         settings::update_settings,
+        lifecycle::wake_machine,
+        lifecycle::pause_machine,
+        lifecycle::pause_all,
+        lifecycle::foreign_leases,
+        lifecycle::set_delete_lock,
+        lifecycle::delete_machine,
     ]
 }

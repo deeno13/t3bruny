@@ -21,4 +21,6 @@ export interface Fleet {
   refreshedAt: string | null;
   /** Why the latest refresh failed; `machines` are then those of the one before. */
   error: string | null;
+  /** Names of deleted machines Bruny still lists after 15 minutes. */
+  cleanupWarnings?: string[];
 }

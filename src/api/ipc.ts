@@ -28,4 +28,10 @@ export const ipc: Bridge = {
     invoke("set_port_link_public", { vmName, portOrId, public: isPublic, confirmed }),
   renamePortLink: (vmName, portOrId, subdomain) =>
     invoke("rename_port_link", { vmName, portOrId, subdomain }),
+  wakeMachine: (vmId) => invoke("wake_machine", { vmId }),
+  pauseMachine: (vmId, includeForeignLeased) => invoke("pause_machine", { vmId, includeForeignLeased }),
+  pauseAll: (includeForeignLeased) => invoke("pause_all", { includeForeignLeased }),
+  foreignLeases: () => invoke("foreign_leases"),
+  setDeleteLock: (vmId, locked, confirmed) => invoke("set_delete_lock", { vmId, locked, confirmed }),
+  deleteMachine: (vmId, confirmed) => invoke("delete_machine", { vmId, confirmed }),
 };
