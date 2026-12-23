@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import type {
   ActivityItem,
+  AddProjectResult,
   BillingSummary,
   Catalog,
   DetectedLaunchers,
@@ -9,6 +10,7 @@ import type {
   Ide,
   IdleNudge,
   IdlePolicy,
+  LocalProject,
   McpClient,
   McpStatus,
   MetricsSnapshot,
@@ -66,6 +68,8 @@ export interface Bridge {
   createMachine(machine: NewMachine): Promise<{ id: string; name: string }>;
   /** Only `switchVersion` replaces a T3 server with an older one. How it goes is in `provisioning`. */
   enableT3Code(vmId: string, switchVersion: boolean): Promise<void>;
+  inspectLocalProject(localPath: string): Promise<LocalProject>;
+  addProject(vmId: string, localPath: string, includeEnvFiles: boolean): Promise<AddProjectResult>;
   pushFolder(
     vmId: string,
     localPath: string,

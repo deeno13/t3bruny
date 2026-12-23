@@ -37,6 +37,10 @@ pub struct Server {
 }
 
 impl Server {
+    pub fn new(endpoint: TunnelEndpoint, token: String) -> Self {
+        Self { endpoint, token }
+    }
+
     /// `target` is a path and query.
     pub(super) fn url(&self, target: &str) -> String {
         format!("{}{target}", self.endpoint)

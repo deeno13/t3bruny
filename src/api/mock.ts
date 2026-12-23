@@ -262,6 +262,30 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
       const known = topics.fleet.machines.find((m) => m.id === id)?.localPort;
       change(id, { localPort: known ?? 42702, t3ServerVersion: topics.provisioning.desktopVersion });
     },
+    inspectLocalProject: async (localPath) => {
+      const name = localPath.split("/").filter(Boolean).pop() || "project";
+      return {
+        projectName: name,
+        remoteUrl: `https://github.com/example/${name}.git`,
+        branch: "main",
+        pushed: true,
+        destinationPath: `~/work/${name}`,
+        envFiles: [".env"],
+      };
+    },
+    addProject: async (_vmId, localPath, includeEnvFiles) => {
+      const name = localPath.split("/").filter(Boolean).pop() || "project";
+      return {
+        projectId: `proj-${name}`,
+        projectName: name,
+        remoteUrl: `https://github.com/example/${name}.git`,
+        branch: "main",
+        cwd: `~/work/${name}`,
+        envFilesWritten: includeEnvFiles ? [".env"] : [],
+        envLinesScrubbed: includeEnvFiles ? 1 : 0,
+        failedEnvFiles: [],
+      };
+    },
     pushFolder: async (vmId, _localPath, remotePath) => ({
       vmName: named(vmId),
       remotePath: remotePath?.trim() || "~/sync",

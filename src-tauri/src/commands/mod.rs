@@ -8,6 +8,7 @@ mod launchers;
 mod lifecycle;
 mod mcp;
 mod port_links;
+mod projects;
 mod provision;
 mod settings;
 mod setup;
@@ -52,6 +53,8 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         provision::create_machine,
         provision::enable_t3_code,
         provision::get_provisioning,
+        projects::inspect_local_project,
+        projects::add_project,
         sync::push_folder,
         sync::pull_folder,
         launchers::detect_launchers,

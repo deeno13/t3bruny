@@ -18,6 +18,8 @@ mod mcp;
 #[cfg(unix)]
 mod port_links;
 #[cfg(unix)]
+mod projects;
+#[cfg(unix)]
 mod provision;
 mod proxy;
 mod rest;

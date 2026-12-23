@@ -41,6 +41,10 @@ impl Lifecycle {
     pub fn set_proxy(&self, proxy: Arc<dyn ProxyRuntime>) {
         let _ = self.proxy.set(proxy);
     }
+
+    pub(crate) fn transport(&self) -> Option<Arc<dyn Transport>> {
+        self.transport.get().cloned()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

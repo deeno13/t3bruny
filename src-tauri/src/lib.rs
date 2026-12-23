@@ -16,6 +16,7 @@ pub mod paths;
 pub mod poller;
 pub mod port_links;
 pub mod process;
+pub mod projects;
 pub mod provision;
 pub mod proxy;
 pub mod reaper;
