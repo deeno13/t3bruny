@@ -10,6 +10,7 @@ mod events;
 #[cfg(unix)]
 mod idle_nudge;
 mod idle_policy;
+mod invariants;
 #[cfg(unix)]
 mod launchers;
 #[cfg(unix)]

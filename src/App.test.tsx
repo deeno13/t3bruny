@@ -115,3 +115,33 @@ describe("settings", () => {
     expect(launch.checked).toBe(true);
   });
 });
+
+describe("keyboard navigation and titles", () => {
+  it("updates document.title per view and returns to fleet on Escape when no dialog is open", async () => {
+    const bridge = createMockBridge();
+    await renderApp(bridge);
+    await screen.findByRole("button", { name: /calm-otter/ });
+    expect(document.title).toBe("Machines | t3bruny");
+
+    await userEvent.click(screen.getByRole("button", { name: /calm-otter/ }));
+    expect(document.title).toBe("calm-otter | t3bruny");
+
+    // Pressing Escape while a confirmation dialog is open does not leave Details.
+    await userEvent.click(screen.getByRole("button", { name: "Delete Machine…" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("button", { name: "Delete" }).className).toContain("danger");
+    await userEvent.keyboard("{Escape}");
+    expect(title()).toBe("calm-otter");
+
+    // Closing the dialog and pressing Escape returns to the fleet.
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await userEvent.keyboard("{Escape}");
+    expect(title()).toBe("Machines");
+    expect(document.title).toBe("Machines | t3bruny");
+
+    await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(document.title).toBe("Settings | t3bruny");
+    await userEvent.keyboard("{Escape}");
+    expect(title()).toBe("Machines");
+  });
+});

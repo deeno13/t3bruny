@@ -128,7 +128,7 @@ function Snapshots({ machine }: { machine: Machine }) {
       ) : snapshots.length === 0 ? (
         <p className="panel-empty">No Snapshots</p>
       ) : (
-        <ul className="activity-list" aria-label="Snapshots">
+        <ul className="activity-list" role="list" aria-label="Snapshots">
           {snapshots.map((snapshot) => (
             <li key={snapshot.id} className="snapshot">
               <div className="activity-row">
@@ -206,6 +206,7 @@ function Snapshots({ machine }: { machine: Machine }) {
         <ConfirmDialog
           title={`Restore ${machine.name} to ${title(asking.snapshot)}?`}
           confirm="Restore"
+          destructive
           onConfirm={() => restore(asking.snapshot)}
           onCancel={() => setAsking(null)}
         >

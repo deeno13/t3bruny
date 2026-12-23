@@ -23,6 +23,7 @@ Automatic waking of Paused Machines for scheduled T3 automations is out of scope
 - [GLOSSARY.md](GLOSSARY.md) — Canonical domain vocabulary
 - [docs/adr/](docs/adr/) — Architecture Decision Records
 - [AGENTS.md](AGENTS.md) — Repository engineering rules and invariants
+- [docs/release-checklist.md](docs/release-checklist.md) — Pre-public release sign-off checklist (`ready-for-human` gates)
 
 ## Development
 

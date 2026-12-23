@@ -68,6 +68,7 @@ function Lifecycle({ machine }: { machine: Machine }) {
         <ConfirmDialog
           title={`Unlock ${name}?`}
           confirm="Unlock"
+          destructive
           onConfirm={() => void run(() => bridge.setDeleteLock(id, false, true))}
           onCancel={cancel}
         >
@@ -78,6 +79,7 @@ function Lifecycle({ machine }: { machine: Machine }) {
         <ConfirmDialog
           title={`Delete ${name}?`}
           confirm="Delete"
+          destructive
           onConfirm={() => void run(() => bridge.deleteMachine(id, true))}
           onCancel={cancel}
         >

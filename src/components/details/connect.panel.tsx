@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useBridge } from "../../api/bridge";
 import type { AgentProvider, ConnectStatus, LoginKind, LoginStep, Machine } from "../../types";
 import type { DetailsPanel } from "../slots";
@@ -27,6 +27,7 @@ function isCancelled(reason: unknown): boolean {
 
 function ConnectPanel({ machine }: { machine: Machine }) {
   const bridge = useBridge();
+  const headingId = useId();
   const [status, setStatus] = useState<ConnectStatus | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -87,19 +88,16 @@ function ConnectPanel({ machine }: { machine: Machine }) {
   return (
     <div className="panel connect-panel">
       <div className="panel-header">
-        <h2>T3 Connect</h2>
-      </div>
-      <label className="setting-row">
-        <span>T3 Connect</span>
+        <h2 id={headingId}>T3 Connect</h2>
         <input
           type="checkbox"
           role="switch"
-          aria-label="T3 Connect"
+          aria-labelledby={headingId}
           checked={status?.connectEnabled ?? false}
           disabled={!status || busy}
           onChange={(event) => toggle(event.target.checked)}
         />
-      </label>
+      </div>
 
       {login && (
         <div className="connect-login" role="status">

@@ -57,7 +57,7 @@ export function FleetView({ fleet, onOpen, onNew, onSettings }: Props) {
           </p>
         ))}
         {groups.map((group) => (
-          <ul key={group.label} className="machines" aria-label={group.label}>
+          <ul key={group.label} className="machines" role="list" aria-label={group.label}>
             {group.machines.map((machine) => (
               <li key={machine.id}>
                 <button type="button" className="machine" onClick={() => onOpen(machine)}>

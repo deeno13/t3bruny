@@ -49,7 +49,13 @@ export function PauseAll({ machines, onProblems }: Props) {
         </button>
       )}
       {asking && (
-        <ConfirmDialog title="Pause all Machines?" confirm="Pause All" onConfirm={() => void pause()} onCancel={() => setAsking(null)}>
+        <ConfirmDialog
+          title="Pause all Machines?"
+          confirm="Pause All"
+          destructive
+          onConfirm={() => void pause()}
+          onCancel={() => setAsking(null)}
+        >
           {asking.length > 0 && (
             <>
               <ul>

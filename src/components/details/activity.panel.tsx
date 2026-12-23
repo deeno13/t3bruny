@@ -29,7 +29,7 @@ function Activity({ machine }: { machine: { id: string } }) {
       {!items || items.length === 0 ? (
         <p className="panel-empty">{items ? "No recent activity" : "Loading…"}</p>
       ) : (
-        <ul className="activity-list" aria-label="Activity Feed">
+        <ul className="activity-list" role="list" aria-label="Activity Feed">
           {items.map((item) => (
             <li key={item.id} className="activity-row">
               <span className="activity-summary">{item.summary}</span>

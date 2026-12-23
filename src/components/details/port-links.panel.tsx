@@ -252,7 +252,7 @@ function PortLinks({ machine }: { machine: Machine }) {
       ) : links.length === 0 ? (
         <p className="port-links-empty">No port links</p>
       ) : (
-        <ul className="port-links-list" aria-label="Port Links">
+        <ul className="port-links-list" role="list" aria-label="Port Links">
           {links.map((link) => {
             const key = linkKey(link);
             const rowBusy = busy === key;

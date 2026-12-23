@@ -129,6 +129,7 @@ function WorkerPool({ machine }: { machine: Machine }) {
         <ConfirmDialog
           title={`Delete ${name}?`}
           confirm="Delete & Release"
+          destructive
           onConfirm={() => void run("release", asking.force, asking.confirmed, true)}
           onCancel={cancel}
         >
@@ -137,7 +138,13 @@ function WorkerPool({ machine }: { machine: Machine }) {
         </ConfirmDialog>
       )}
       {asking?.about === "unlock" && (
-        <ConfirmDialog title={`Force Unlock ${name}?`} confirm="Force Unlock" onConfirm={() => void run("unlock")} onCancel={cancel}>
+        <ConfirmDialog
+          title={`Force Unlock ${name}?`}
+          confirm="Force Unlock"
+          destructive
+          onConfirm={() => void run("unlock")}
+          onCancel={cancel}
+        >
           <p>
             The Lease is removed and the Machine is left as it is.
             {status.usingFallback && " Only the lock on this computer is removed."}

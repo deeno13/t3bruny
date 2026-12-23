@@ -271,6 +271,7 @@ async fn closing_ends_ssh_and_its_proxy_at_once() {
     let endpoint = first.unwrap();
     assert_eq!(second.unwrap(), endpoint);
     assert_eq!(tunnel.tunnel_endpoint("vm-1"), Some(endpoint));
+    until("ssh pid to be recorded", || !machine.pids().is_empty()).await;
     let [(ssh, proxy)] = machine.pids()[..] else {
         panic!("one ssh serves both callers: {:?}", machine.pids());
     };
@@ -285,10 +286,15 @@ async fn closing_ends_ssh_and_its_proxy_at_once() {
 
     // One that dies on its own is replaced; quitting the app ends that one too.
     tunnel.ensure_tunnel("vm-1").await.unwrap();
+    until("second ssh pid to be recorded", || {
+        machine.pids().len() >= 2
+    })
+    .await;
     // SAFETY: signals the fake `ssh` this test started.
     unsafe { libc::kill(-machine.pids()[1].0, libc::SIGKILL) };
     until("ssh to die", || tunnel.tunnel_endpoint("vm-1").is_none()).await;
     tunnel.ensure_tunnel("vm-1").await.unwrap();
+    until("third ssh pid to be recorded", || machine.pids().len() >= 3).await;
     let (ssh, proxy) = machine.pids()[2];
     tunnel.close_all();
     until("ssh to end", || !is_running(ssh) && !is_running(proxy)).await;
