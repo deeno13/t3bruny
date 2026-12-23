@@ -20,4 +20,6 @@ export type PoolOutcome =
   | { kind: "released"; worker: string }
   /** The lock host is unreachable: ask before trusting local locks. */
   | { kind: "needsConfirmation" }
+  /** Untracked or foreign `burst-*` Machine: ask before deleting. */
+  | { kind: "confirmBurstDelete"; worker: string; reason: string }
   | { kind: "leased"; worker: string; host: string; label: string };

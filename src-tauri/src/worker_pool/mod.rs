@@ -7,17 +7,30 @@ use crate::app::App;
 use crate::bruny::{PowerState, Vm};
 use crate::contracts::{LeaseCheck, LeaseGuard};
 use crate::lifecycle::{PauseOptions, PauseOutcome};
-use crate::store::WorkerPoolSettings;
-use anyhow::{Result, bail};
+use crate::process;
+use crate::provision::CreatedMachine;
+use crate::store::{TrackedBurst, WorkerPoolSettings};
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use chrono::DateTime;
 use lock_store::{Acquire, Holder, LockStore, Opened, Release};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 
 /// The Lease label when none is given.
 const DEFAULT_LABEL: &str = "t3bruny";
+/// `bruny fork` returns once Bruny has finished creating the Machine.
+const BURST_FORK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// `fork --json` prints one Machine, or an array of them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Forked {
+    Many(Vec<CreatedMachine>),
+    One(CreatedMachine),
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +72,12 @@ pub enum PoolOutcome {
     },
     /// The lock host is unreachable: ask the user before trusting local locks.
     NeedsConfirmation,
+    /// Deleting a `burst-*` Machine needs explicit confirmation unless tracked by this install
+    /// with a matching persisted `owner` on both the tracking record and the active Lease.
+    ConfirmBurstDelete {
+        worker: String,
+        reason: String,
+    },
     /// Someone else holds the Lease.
     Leased {
         worker: String,
@@ -125,27 +144,22 @@ impl App {
         Ok(status)
     }
 
-    /// Leases `worker`, or else the first free persistent Worker, and wakes it.
+    /// Leases `worker`, or else the first free persistent Worker, and wakes it. When `burst` is
+    /// true and all persistent Workers are leased, forks a disposable `burst-<stamp>` Machine from
+    /// the configured golden Snapshot.
     pub async fn pool_acquire(
         &self,
         worker: Option<&str>,
         label: Option<&str>,
         confirm_local_fallback: bool,
+        burst: bool,
     ) -> Result<PoolOutcome> {
         let pool = self.enabled_pool()?;
         let opened = self.pool_open(&pool).await?;
         if opened.using_fallback && !confirm_local_fallback {
             return Ok(PoolOutcome::NeedsConfirmation);
         }
-        let holder = Holder {
-            owner: self.pool_owner()?,
-            host: host_short(),
-            label: label
-                .map(str::trim)
-                .filter(|label| !label.is_empty())
-                .unwrap_or(DEFAULT_LABEL)
-                .to_owned(),
-        };
+        let holder = self.pool_holder(label)?;
         let vms = self.pool_machines().await?;
         let candidates = match worker {
             Some(worker) => vec![worker.to_owned()],
@@ -185,18 +199,133 @@ impl App {
             }
         }
         match leased {
+            Some(_) if burst && worker.is_none() => {
+                self.burst_fork_with(&pool, &opened, &holder, &vms).await
+            }
             Some(leased) => Ok(leased),
             None => bail!("There is no Machine named {}", candidates.join(" or ")),
         }
     }
 
-    /// Pauses the Worker, sees it Paused, and only then removes its Lease. Another host's
-    /// unexpired Lease stops this unless `force`.
+    /// Forks a disposable `burst-<MMDD-HHMMSS>` Machine from the configured golden Snapshot,
+    /// records it in `tracked_bursts` and `pending_forks`, and acquires its Lease.
+    pub async fn pool_burst_fork(
+        &self,
+        label: Option<&str>,
+        confirm_local_fallback: bool,
+    ) -> Result<PoolOutcome> {
+        let pool = self.enabled_pool()?;
+        let opened = self.pool_open(&pool).await?;
+        if opened.using_fallback && !confirm_local_fallback {
+            return Ok(PoolOutcome::NeedsConfirmation);
+        }
+        let holder = self.pool_holder(label)?;
+        let vms = self.pool_machines().await?;
+        self.burst_fork_with(&pool, &opened, &holder, &vms).await
+    }
+
+    async fn burst_fork_with(
+        &self,
+        pool: &WorkerPoolSettings,
+        opened: &Opened,
+        holder: &Holder,
+        vms: &[Vm],
+    ) -> Result<PoolOutcome> {
+        let snapshot = pool.golden_snapshot.trim();
+        ensure!(
+            !snapshot.is_empty() && !snapshot.starts_with('-'),
+            "Configure a valid golden Snapshot name before Burst Forking"
+        );
+        ensure!(
+            pool.max_vms > 0 && vms.len() < pool.max_vms as usize,
+            "Cannot Burst Fork: all {} VM slots are in use ({}/{})",
+            pool.max_vms,
+            vms.len(),
+            pool.max_vms
+        );
+        let name = format!("burst-{}", self.clock.now().format("%m%d-%H%M%S"));
+        let cli = self.cli().await.context("The bruny CLI is not installed")?;
+        let cmd = cli.background_command(
+            "fork",
+            [
+                snapshot,
+                "--snapshot",
+                "--name",
+                &name,
+                "--no-agent-logins",
+                "--json",
+            ],
+        );
+        let printed = process::run(cmd, "", BURST_FORK_TIMEOUT).await;
+        // Also after a failure, which may have left a Machine made.
+        self.refresh_fleet().await;
+        let machines = match serde_json::from_str(&printed?)
+            .context("Bruny forked, but t3bruny does not understand its answer")?
+        {
+            Forked::Many(machines) => machines,
+            Forked::One(machine) => vec![machine],
+        };
+        let machine = machines.into_iter().next().context(
+            "Bruny made no Machine: the account's credit or limits, or the room on the host, \
+             stopped it",
+        )?;
+        check_worker(&machine.name)?;
+        let created_at = self.clock.now();
+        // Record both `pending_forks` (for T3 identity hygiene) and `tracked_bursts` (for safe
+        // Release auto-delete across restarts) before acquiring the Lease.
+        self.store.update(|state| {
+            state.pending_forks.insert(machine.id.clone());
+            state.tracked_bursts.insert(
+                machine.name.clone(),
+                TrackedBurst {
+                    vm_name: machine.name.clone(),
+                    vm_id: machine.id.clone(),
+                    owner: holder.owner.clone(),
+                    created_at,
+                },
+            );
+            Ok(())
+        })?;
+        match opened
+            .store
+            .acquire(&machine.name, holder, pool.lease_ttl_secs)
+            .await?
+        {
+            Acquire::Acquired { .. } => Ok(PoolOutcome::Acquired {
+                worker: machine.name,
+            }),
+            Acquire::Held(lease) => Ok(PoolOutcome::Leased {
+                worker: machine.name,
+                host: lease.host,
+                label: lease.label,
+            }),
+        }
+    }
+
+    fn pool_holder(&self, label: Option<&str>) -> Result<Holder> {
+        Ok(Holder {
+            owner: self.pool_owner()?,
+            host: host_short(),
+            label: label
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .unwrap_or(DEFAULT_LABEL)
+                .to_owned(),
+        })
+    }
+
+    /// Pauses a persistent Worker (seeing it Paused), or deletes a Burst Fork, and only then
+    /// removes its Lease. Another host's unexpired Lease stops this unless `force`.
+    ///
+    /// A Burst Fork is deleted without confirmation only when this install recorded creating it
+    /// in `tracked_bursts` (same `vm_id`) AND this install's persisted `owner` matches both the
+    /// tracking record and the active Lease's `owner`.
     pub async fn pool_release(
         &self,
         worker: &str,
         force: bool,
         confirm_local_fallback: bool,
+        confirm_burst_delete: bool,
     ) -> Result<PoolOutcome> {
         check_worker(worker)?;
         let pool = self.enabled_pool()?;
@@ -213,22 +342,53 @@ impl App {
         if !force && let Some(lease) = opened.snapshot.foreign(worker, &host) {
             return Ok(leased(lease.host, lease.label));
         }
-        // A Machine that is gone leaves only its Lease to remove.
+        let tracked = self
+            .store
+            .read(|state| state.tracked_bursts.get(worker).cloned());
+        let is_burst = worker.starts_with("burst-") || tracked.is_some();
+        // A Machine that is gone leaves only its tracking record and Lease to remove.
         if let Some(vm) = self
             .pool_machines()
             .await?
-            .iter()
+            .into_iter()
             .find(|vm| vm.name == worker)
         {
-            // Asks the Lease guard again, so a Lease taken meanwhile still counts.
-            let options = PauseOptions {
-                include_foreign_leased: force,
-            };
-            if let PauseOutcome::SkippedForeignLease(lease) =
-                self.pause_machine_pipeline(&vm.id, options).await?
-            {
-                return Ok(leased(lease.host, lease.label));
+            if is_burst {
+                let caller_owner = self.pool_owner()?;
+                let lease_owner = opened.snapshot.live(worker).map(|lease| lease.owner);
+                let denial = burst_delete_denial(
+                    tracked.as_ref(),
+                    &vm.id,
+                    &caller_owner,
+                    lease_owner.as_deref(),
+                );
+                if let Some(reason) = denial
+                    && !confirm_burst_delete
+                {
+                    return Ok(PoolOutcome::ConfirmBurstDelete {
+                        worker: worker.to_owned(),
+                        reason: reason.to_owned(),
+                    });
+                }
+                self.delete_machine(&vm.id, true).await?;
+                self.reap_deletes().await;
+            } else {
+                // Asks the Lease guard again, so a Lease taken meanwhile still counts.
+                let options = PauseOptions {
+                    include_foreign_leased: force,
+                };
+                if let PauseOutcome::SkippedForeignLease(lease) =
+                    self.pause_machine_pipeline(&vm.id, options).await?
+                {
+                    return Ok(leased(lease.host, lease.label));
+                }
             }
+        }
+        if tracked.is_some() {
+            self.store.update(|state| {
+                state.tracked_bursts.remove(worker);
+                Ok(())
+            })?;
         }
         Ok(match opened.store.release(worker, &host, force).await? {
             Release::Released => PoolOutcome::Released {
@@ -314,6 +474,32 @@ impl App {
         let dirs = std::env::split_paths(&path).chain(self.paths.cli_dirs().iter().cloned());
         std::env::join_paths(dirs.filter(|d| d.is_absolute()))
             .is_ok_and(|dirs| which::which_in("bruny-pool", Some(dirs), "/").is_ok())
+    }
+}
+
+/// Why a `burst-*` Machine may not be deleted without explicit desktop confirmation; `None` only
+/// when both tracked-by-`t3bruny` (same `vm_id`) and persisted-`owner` match hold.
+fn burst_delete_denial(
+    tracked: Option<&TrackedBurst>,
+    vm_id: &str,
+    caller_owner: &str,
+    lease_owner: Option<&str>,
+) -> Option<&'static str> {
+    let Some(tracked) = tracked else {
+        return Some("This Machine was not created as a Burst Fork by t3bruny.");
+    };
+    if tracked.vm_id != vm_id {
+        return Some("This Machine's ID does not match the tracked Burst Fork record.");
+    }
+    if tracked.owner != caller_owner {
+        return Some("This Burst Fork was created by a different Pool owner.");
+    }
+    match lease_owner {
+        None => Some("No active Lease was found for this Burst Fork."),
+        Some(owner) if owner != caller_owner => {
+            Some("This Burst Fork's Lease is owned by another caller.")
+        }
+        Some(_) => None,
     }
 }
 

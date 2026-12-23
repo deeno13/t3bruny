@@ -78,6 +78,7 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         mcp::set_mcp_port,
         worker_pool::pool_status,
         worker_pool::pool_acquire,
+        worker_pool::pool_burst_fork,
         worker_pool::pool_release,
         worker_pool::pool_force_unlock,
         snapshots::list_snapshots,

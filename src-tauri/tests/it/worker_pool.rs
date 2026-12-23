@@ -283,6 +283,10 @@ struct Desktop {
 /// An app with the real Lease guard, whose `PATH` has a fake `ssh` to the "lock host" and whatever
 /// else is put in its `path` directory.
 fn open(root: &Path) -> Arc<App> {
+    open_with_clock(root, Arc::new(SystemClock))
+}
+
+fn open_with_clock(root: &Path, clock: SharedClock) -> Arc<App> {
     let guard = Arc::new(WorkerPoolLeaseGuard::default());
     let env = AuthEnv {
         path: Some(std::env::join_paths([root.join("path"), "/bin".into()]).unwrap()),
@@ -291,7 +295,7 @@ fn open(root: &Path) -> Arc<App> {
     let app = App::new(
         AppPaths::under(root),
         env,
-        Arc::new(SystemClock),
+        clock,
         guard.clone(),
         Box::new(|_, _| {}),
     )
@@ -302,6 +306,10 @@ fn open(root: &Path) -> Arc<App> {
 
 impl Desktop {
     async fn new(lock_host: &str) -> Self {
+        Self::with_clock(lock_host, Arc::new(SystemClock)).await
+    }
+
+    async fn with_clock(lock_host: &str, clock: SharedClock) -> Self {
         let bruny = MockBruny::start().await;
         let root = tempfile::tempdir().unwrap();
         let paths = AppPaths::under(root.path());
@@ -312,7 +320,7 @@ impl Desktop {
         )
         .unwrap();
         fake_cli(&root.path().join("bin"), "exit 0");
-        let app = open(root.path());
+        let app = open_with_clock(root.path(), clock);
         assert_eq!(app.setup().await.auth, AuthState::SignedIn);
         let desktop = Self { bruny, root, app };
         desktop.configure(|pool| {
@@ -320,6 +328,31 @@ impl Desktop {
             pool.lock_host = lock_host.to_owned();
         });
         desktop
+    }
+
+    /// Installs a fake `bruny` that logs its argv to `bruny.log` and prints `fork-out.json` for
+    /// `fork`.
+    fn fake_fork_cli(&self) {
+        let log = self.root.path().join("bruny.log");
+        let out = self.root.path().join("fork-out.json");
+        let script = format!(
+            "printf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = fork ]; then cat '{}'; fi\n",
+            log.display(),
+            out.display(),
+        );
+        fake_cli(&self.root.path().join("bin"), &script);
+    }
+
+    fn fork_answer(&self, value: Value) {
+        fs::write(self.root.path().join("fork-out.json"), value.to_string()).unwrap();
+    }
+
+    fn cli_log(&self) -> Vec<String> {
+        fs::read_to_string(self.root.path().join("bruny.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     fn configure(&self, change: impl FnOnce(&mut WorkerPoolSettings)) {
@@ -403,7 +436,13 @@ async fn the_pool_is_off_with_no_lock_host_until_opted_in() {
     let status = desktop.app.pool_status().await.unwrap();
     assert!(!status.enabled && !status.bruny_pool_detected);
     assert!(status.workers.is_empty());
-    assert!(desktop.app.pool_acquire(None, None, false).await.is_err());
+    assert!(
+        desktop
+            .app
+            .pool_acquire(None, None, false, false)
+            .await
+            .is_err()
+    );
 
     // Off, a Lease holds nothing back.
     desktop.pausable("worker-01");
@@ -446,17 +485,23 @@ async fn an_unreachable_lock_host_needs_confirmation() {
     let status = app.pool_status().await.unwrap();
     assert!(status.using_fallback);
 
-    let asked = app.pool_acquire(None, None, false).await.unwrap();
+    let asked = app.pool_acquire(None, None, false, false).await.unwrap();
     assert_eq!(asked, PoolOutcome::NeedsConfirmation);
     assert_eq!(desktop.locks(), json!({}));
-    let taken = app.pool_acquire(None, None, true).await.unwrap();
+    let taken = app.pool_acquire(None, None, true, false).await.unwrap();
     assert_eq!(taken, acquired("worker-01"));
-    let asked = app.pool_release("worker-01", false, false).await.unwrap();
+    let asked = app
+        .pool_release("worker-01", false, false, false)
+        .await
+        .unwrap();
     assert_eq!(asked, PoolOutcome::NeedsConfirmation);
     assert_eq!(desktop.bruny.count("POST /v1/vms/vm-worker-01/actions"), 0);
 
     desktop.pausable("worker-01");
-    let done = app.pool_release("worker-01", false, true).await.unwrap();
+    let done = app
+        .pool_release("worker-01", false, true, false)
+        .await
+        .unwrap();
     assert_eq!(done, released("worker-01"));
     assert_eq!(desktop.locks(), json!({}));
 }
@@ -472,7 +517,7 @@ async fn acquire_takes_a_free_worker_on_the_lock_host_and_wakes_it() {
     );
     let app = &desktop.app;
     assert_eq!(
-        app.pool_acquire(None, None, false).await.unwrap(),
+        app.pool_acquire(None, None, false, false).await.unwrap(),
         leased("worker-02")
     );
     python(&lock_host, &["release", "worker-02", "laptop", "0"]);
@@ -483,7 +528,10 @@ async fn acquire_takes_a_free_worker_on_the_lock_host_and_wakes_it() {
     desktop
         .bruny
         .on("/v1/vms/vm-worker-02/actions", 200, json!({}));
-    let taken = app.pool_acquire(None, Some("tests"), false).await.unwrap();
+    let taken = app
+        .pool_acquire(None, Some("tests"), false, false)
+        .await
+        .unwrap();
     assert_eq!(taken, acquired("worker-02"));
     assert_eq!(
         desktop.bruny.bodies("POST /v1/vms/vm-worker-02/actions"),
@@ -504,7 +552,7 @@ async fn a_failed_wake_gives_the_lease_back() {
         .on("/v1/vms/vm-worker-01/actions", 400, json!({}));
     let taken = desktop
         .app
-        .pool_acquire(Some("worker-01"), None, false)
+        .pool_acquire(Some("worker-01"), None, false, false)
         .await;
     assert!(taken.is_err());
     assert_eq!(desktop.locks(), json!({}));
@@ -516,18 +564,28 @@ async fn release_unlocks_only_a_machine_seen_paused_and_leaves_foreign_ones() {
     desktop.machines(&["worker-01"], "running");
     let app = &desktop.app;
     desktop.leased_by("worker-01", "laptop");
-    let refused = app.pool_release("worker-01", false, false).await.unwrap();
+    let refused = app
+        .pool_release("worker-01", false, false, false)
+        .await
+        .unwrap();
     assert_eq!(refused, leased("worker-01"));
     assert!(desktop.bruny.requests().is_empty());
 
     desktop
         .bruny
         .on("/v1/vms/vm-worker-01/actions", 400, json!({}));
-    assert!(app.pool_release("worker-01", true, false).await.is_err());
+    assert!(
+        app.pool_release("worker-01", true, false, false)
+            .await
+            .is_err()
+    );
     assert_eq!(desktop.locks()["worker-01"]["host"], "laptop");
 
     desktop.pausable("worker-01");
-    let done = app.pool_release("worker-01", true, false).await.unwrap();
+    let done = app
+        .pool_release("worker-01", true, false, false)
+        .await
+        .unwrap();
     assert_eq!(done, released("worker-01"));
     assert_eq!(desktop.locks(), json!({}));
     assert!(
@@ -572,4 +630,315 @@ async fn pause_and_pause_all_skip_a_foreign_leased_worker() {
     assert_eq!(summary.paused, ["worker-02"]);
     assert_eq!(summary.skipped_foreign.len(), 1);
     assert_eq!(desktop.bruny.count("POST /v1/vms/vm-worker-01/actions"), 0);
+}
+
+#[tokio::test]
+async fn burst_fork_enforces_max_vm_cap_without_calling_bruny_fork() {
+    let desktop = Desktop::new("").await;
+    desktop.fake_fork_cli();
+    desktop.configure(|pool| pool.max_vms = 2);
+    desktop.machines(&["worker-01", "worker-02"], "running");
+
+    let err = desktop
+        .app
+        .pool_burst_fork(Some("ci"), false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("2/2"), "{err:#}");
+    assert!(desktop.cli_log().is_empty());
+    assert!(desktop.locks().as_object().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn burst_fork_needs_confirmation_under_local_fallback() {
+    let desktop = Desktop::new("lock-host").await;
+    desktop.unreachable_lock_host();
+    desktop.fake_fork_cli();
+    desktop.machines(&["worker-01"], "running");
+    let burst_name = "burst-1224-020000";
+    desktop.fork_answer(json!({ "id": "vm-burst-1", "name": burst_name }));
+
+    let outcome = desktop
+        .app
+        .pool_burst_fork(Some("ci"), false)
+        .await
+        .unwrap();
+    assert_eq!(outcome, PoolOutcome::NeedsConfirmation);
+    assert!(desktop.cli_log().is_empty());
+    assert_eq!(desktop.locks(), json!({}));
+
+    let outcome = desktop.app.pool_burst_fork(Some("ci"), true).await.unwrap();
+    assert_eq!(outcome, acquired(burst_name));
+    assert_eq!(desktop.cli_log().len(), 1);
+}
+
+#[tokio::test]
+async fn burst_fork_tracks_owner_pending_forks_and_acquires_lease_via_pool_acquire() {
+    let stamp = DateTime::from_timestamp(now(), 0).unwrap();
+    let expected_name = format!("burst-{}", stamp.format("%m%d-%H%M%S"));
+    let expected_name = expected_name.as_str();
+    let desktop = Desktop::with_clock("", FakeClock::new(stamp)).await;
+    desktop.fake_fork_cli();
+    desktop.configure(|pool| {
+        pool.workers = vec!["worker-01".into()];
+        pool.golden_snapshot = "dev-golden".into();
+        pool.max_vms = 3;
+    });
+    desktop.machines(&["worker-01"], "running");
+    desktop.leased_by("worker-01", "laptop");
+    desktop.fork_answer(json!({ "id": "vm-burst-1", "name": expected_name }));
+
+    let outcome = desktop
+        .app
+        .pool_acquire(None, Some("agent-run"), false, true)
+        .await
+        .unwrap();
+    assert_eq!(outcome, acquired(expected_name));
+    assert_eq!(
+        desktop.cli_log(),
+        [format!(
+            "fork dev-golden --snapshot --name {expected_name} --no-agent-logins --json"
+        )]
+    );
+
+    let owner = desktop.app.pool_owner().unwrap();
+    desktop.app.store.read(|state| {
+        assert!(state.pending_forks.contains("vm-burst-1"));
+        let tracked = state.tracked_bursts.get(expected_name).unwrap();
+        assert_eq!(tracked.vm_id, "vm-burst-1");
+        assert_eq!(tracked.vm_name, expected_name);
+        assert_eq!(tracked.owner, owner);
+        assert_eq!(tracked.created_at, stamp);
+    });
+    let lease = &desktop.locks()[expected_name];
+    assert_eq!(lease["owner"], owner);
+    assert_eq!(lease["host"], host_short());
+    assert_eq!(lease["label"], "agent-run");
+}
+
+#[tokio::test]
+async fn release_auto_deletes_tracked_owned_burst_fork_after_restart() {
+    let stamp = DateTime::from_timestamp(now(), 0).unwrap();
+    let burst_name = format!("burst-{}", stamp.format("%m%d-%H%M%S"));
+    let burst_name = burst_name.as_str();
+    let desktop = Desktop::with_clock("", FakeClock::new(stamp)).await;
+    desktop.fake_fork_cli();
+    desktop.machines(&["worker-01"], "running");
+    desktop.fork_answer(json!({ "id": "vm-burst-1", "name": burst_name }));
+
+    let created = desktop
+        .app
+        .pool_burst_fork(Some("ci"), false)
+        .await
+        .unwrap();
+    assert_eq!(created, acquired(burst_name));
+
+    // Simulate an app restart by reopening Store/App from disk.
+    let restarted = open(desktop.home());
+    assert_eq!(restarted.setup().await.auth, AuthState::SignedIn);
+    let burst_vm = vm("vm-burst-1", burst_name, "running");
+    desktop
+        .bruny
+        .then("/v1/vms", 200, page(vec![burst_vm.clone()], None));
+    desktop.bruny.on("/v1/vms", 200, page(vec![], None));
+    desktop.bruny.on("/v1/vms/vm-burst-1", 200, burst_vm);
+
+    let released_outcome = restarted
+        .pool_release(burst_name, false, false, false)
+        .await
+        .unwrap();
+    assert_eq!(released_outcome, released(burst_name));
+    assert_eq!(desktop.bruny.count("DELETE /v1/vms/vm-burst-1"), 1);
+    assert_eq!(desktop.locks(), json!({}));
+    restarted.store.read(|state| {
+        assert!(!state.tracked_bursts.contains_key(burst_name));
+        assert!(!state.pending_forks.contains("vm-burst-1"));
+        assert!(state.pending_deletes.is_empty());
+    });
+}
+
+#[tokio::test]
+async fn release_requires_confirmation_for_untracked_or_foreign_burst_machines() {
+    let desktop = Desktop::new("").await;
+    let this_host = host_short();
+    let this_owner = desktop.app.pool_owner().unwrap();
+
+    // 1. Untracked Machine named `burst-manual` leased by THIS install's owner.
+    desktop.machines(&["burst-manual"], "running");
+    python(
+        desktop.home(),
+        &[
+            "acquire",
+            "burst-manual",
+            &this_owner,
+            &this_host,
+            "ci",
+            "600",
+        ],
+    );
+    let outcome = desktop
+        .app
+        .pool_release("burst-manual", false, false, false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&outcome, PoolOutcome::ConfirmBurstDelete { worker, .. } if worker == "burst-manual"),
+        "{outcome:?}"
+    );
+    assert_eq!(desktop.bruny.count("DELETE /v1/vms/vm-burst-manual"), 0);
+    assert_eq!(desktop.locks()["burst-manual"]["owner"], this_owner);
+
+    // 2. Tracked Burst Fork whose Lease `owner` belongs to another caller on the same host.
+    let burst_foreign = "burst-1224-030000";
+    desktop
+        .app
+        .store
+        .update(|state| {
+            state.tracked_bursts.insert(
+                burst_foreign.into(),
+                t3bruny_lib::store::TrackedBurst {
+                    vm_name: burst_foreign.into(),
+                    vm_id: format!("vm-{burst_foreign}"),
+                    owner: this_owner.clone(),
+                    created_at: DateTime::UNIX_EPOCH,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    desktop.machines(&["burst-manual", burst_foreign], "running");
+    python(
+        desktop.home(),
+        &[
+            "acquire",
+            burst_foreign,
+            "other-owner",
+            &this_host,
+            "cli",
+            "600",
+        ],
+    );
+    let outcome = desktop
+        .app
+        .pool_release(burst_foreign, false, false, false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&outcome, PoolOutcome::ConfirmBurstDelete { worker, .. } if worker == burst_foreign),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        desktop
+            .bruny
+            .count(&format!("DELETE /v1/vms/vm-{burst_foreign}")),
+        0
+    );
+
+    // 3. Tracked Burst Fork whose persisted tracking owner differs from caller owner.
+    let burst_other_owner = "burst-1224-040000";
+    desktop
+        .app
+        .store
+        .update(|state| {
+            state.tracked_bursts.insert(
+                burst_other_owner.into(),
+                t3bruny_lib::store::TrackedBurst {
+                    vm_name: burst_other_owner.into(),
+                    vm_id: format!("vm-{burst_other_owner}"),
+                    owner: "t3bruny:different".into(),
+                    created_at: DateTime::UNIX_EPOCH,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    desktop.machines(
+        &["burst-manual", burst_foreign, burst_other_owner],
+        "running",
+    );
+    python(
+        desktop.home(),
+        &[
+            "acquire",
+            burst_other_owner,
+            &this_owner,
+            &this_host,
+            "ci",
+            "600",
+        ],
+    );
+    let outcome = desktop
+        .app
+        .pool_release(burst_other_owner, false, false, false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&outcome, PoolOutcome::ConfirmBurstDelete { worker, .. } if worker == burst_other_owner),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        desktop
+            .bruny
+            .count(&format!("DELETE /v1/vms/vm-{burst_other_owner}")),
+        0
+    );
+
+    // 4. Tracked Burst Fork with no active Lease.
+    let burst_unleased = "burst-1224-050000";
+    desktop
+        .app
+        .store
+        .update(|state| {
+            state.tracked_bursts.insert(
+                burst_unleased.into(),
+                t3bruny_lib::store::TrackedBurst {
+                    vm_name: burst_unleased.into(),
+                    vm_id: format!("vm-{burst_unleased}"),
+                    owner: this_owner.clone(),
+                    created_at: DateTime::UNIX_EPOCH,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    desktop.machines(
+        &[
+            "burst-manual",
+            burst_foreign,
+            burst_other_owner,
+            burst_unleased,
+        ],
+        "running",
+    );
+    let outcome = desktop
+        .app
+        .pool_release(burst_unleased, false, false, false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&outcome, PoolOutcome::ConfirmBurstDelete { worker, .. } if worker == burst_unleased),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        desktop
+            .bruny
+            .count(&format!("DELETE /v1/vms/vm-{burst_unleased}")),
+        0
+    );
+
+    // 5. Explicit confirmation deletes the untracked `burst-manual` and releases its Lease.
+    let manual_vm = vm("vm-burst-manual", "burst-manual", "running");
+    desktop
+        .bruny
+        .then("/v1/vms", 200, page(vec![manual_vm.clone()], None));
+    desktop.bruny.on("/v1/vms", 200, page(vec![], None));
+    desktop.bruny.on("/v1/vms/vm-burst-manual", 200, manual_vm);
+    let confirmed = desktop
+        .app
+        .pool_release("burst-manual", false, false, true)
+        .await
+        .unwrap();
+    assert_eq!(confirmed, released("burst-manual"));
+    assert_eq!(desktop.bruny.count("DELETE /v1/vms/vm-burst-manual"), 1);
+    assert!(desktop.locks().get("burst-manual").is_none());
 }

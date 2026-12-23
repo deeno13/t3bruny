@@ -71,9 +71,11 @@ export const ipc: Bridge = {
   registerMcpClient: (client) => invoke("register_mcp_client", { client }),
   setMcpPort: (port) => invoke("set_mcp_port", { port }),
   poolStatus: () => invoke("pool_status"),
-  poolAcquire: (worker, label, confirmLocalFallback) =>
-    invoke("pool_acquire", { worker, label, confirmLocalFallback }),
-  poolRelease: (worker, force, confirmLocalFallback) =>
-    invoke("pool_release", { worker, force, confirmLocalFallback }),
+  poolAcquire: (worker, label, confirmLocalFallback, burst = false) =>
+    invoke("pool_acquire", { worker, label, confirmLocalFallback, burst }),
+  poolBurstFork: (label, confirmLocalFallback) =>
+    invoke("pool_burst_fork", { label, confirmLocalFallback }),
+  poolRelease: (worker, force, confirmLocalFallback, confirmBurstDelete = false) =>
+    invoke("pool_release", { worker, force, confirmLocalFallback, confirmBurstDelete }),
   poolForceUnlock: (worker, confirmed) => invoke("pool_force_unlock", { worker, confirmed }),
 };

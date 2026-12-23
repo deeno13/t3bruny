@@ -431,6 +431,12 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
       };
     },
     poolAcquire: async (worker) => ({ kind: "acquired", worker: worker ?? "worker-01" }),
+    poolBurstFork: async () => {
+      const name = "burst-1224-020000";
+      const created = mockMachine({ name, powerState: "running", status: "running" });
+      setMachines([...topics.fleet.machines, created]);
+      return { kind: "acquired", worker: name };
+    },
     poolRelease: async (worker) => ({ kind: "released", worker }),
     poolForceUnlock: async (worker) => ({ kind: "released", worker }),
   };

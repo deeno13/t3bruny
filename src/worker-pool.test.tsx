@@ -65,9 +65,9 @@ describe("Worker Pool panel", () => {
     expect(screen.getByText("laptop")).toBeTruthy();
     expect(screen.getByText("1h 30m left")).toBeTruthy();
     await userEvent.click(button("Pause & Release"));
-    expect(release).toHaveBeenLastCalledWith("worker-01", false, false);
+    expect(release).toHaveBeenLastCalledWith("worker-01", false, false, false);
     await userEvent.click(inDialog("Release anyway"));
-    expect(release).toHaveBeenLastCalledWith("worker-01", true, false);
+    expect(release).toHaveBeenLastCalledWith("worker-01", true, false, false);
   });
 
   it("force unlocks only once confirmed", async () => {
@@ -80,6 +80,57 @@ describe("Worker Pool panel", () => {
     await userEvent.click(button("Force Unlock…"));
     await userEvent.click(inDialog("Force Unlock"));
     expect(unlock).toHaveBeenCalledWith("worker-01", true);
+  });
+
+  it("creates a Burst Fork from the fleet view and confirms under local fallback", async () => {
+    const bridge = pool({ usingFallback: true });
+    const fork = vi.spyOn(bridge, "poolBurstFork");
+    await renderApp(bridge);
+    await userEvent.click(await screen.findByRole("button", { name: "Burst Fork" }));
+    await userEvent.click(inDialog("Cancel"));
+    expect(fork).not.toHaveBeenCalled();
+    await userEvent.click(button("Burst Fork"));
+    await userEvent.click(inDialog("Burst Fork"));
+    expect(fork).toHaveBeenCalledWith(null, true);
+    expect(await screen.findByText("Forked burst-1224-020000")).toBeTruthy();
+  });
+
+  it("confirms before deleting an untracked burst-* Machine", async () => {
+    const bridge = createMockBridge({
+      settings: { ...DEFAULT_SETTINGS, workerPool: { ...DEFAULT_SETTINGS.workerPool, enabled: true } },
+      fleet: {
+        machines: [mockMachine({ name: "burst-manual", powerState: "running", status: "running" })],
+        refreshedAt: "2026-12-23T08:00:00Z",
+        error: null,
+      },
+    });
+    bridge.poolStatus = async () => ({
+      enabled: true,
+      brunyPoolDetected: false,
+      source: "local",
+      usingFallback: false,
+      workers: [],
+    });
+    const confirmDelete = {
+      kind: "confirmBurstDelete" as const,
+      worker: "burst-manual",
+      reason: "This Machine was not created as a Burst Fork by t3bruny.",
+    };
+    const release = vi
+      .spyOn(bridge, "poolRelease")
+      .mockResolvedValueOnce(confirmDelete)
+      .mockResolvedValueOnce(confirmDelete);
+    await renderApp(bridge);
+    await userEvent.click(await screen.findByRole("button", { name: /burst-manual/ }));
+    await screen.findByRole("heading", { name: "Worker Pool" });
+    await userEvent.click(button("Release & Delete"));
+    expect(release).toHaveBeenLastCalledWith("burst-manual", false, false, false);
+    expect(await screen.findByText("This Machine was not created as a Burst Fork by t3bruny.")).toBeTruthy();
+    await userEvent.click(inDialog("Cancel"));
+    expect(release).toHaveBeenCalledTimes(1);
+    await userEvent.click(button("Release & Delete"));
+    await userEvent.click(inDialog("Delete & Release"));
+    expect(release).toHaveBeenLastCalledWith("burst-manual", false, false, true);
   });
 });
 

@@ -7,8 +7,9 @@ import { LocalLocksOnly, usePoolStatus } from "../WorkerPoolBanner";
 
 type Action = "acquire" | "release";
 type Asking =
-  | { about: "fallback"; action: Action; force: boolean }
+  | { about: "fallback"; action: Action; force: boolean; confirmBurstDelete: boolean }
   | { about: "foreign"; host: string; label: string; confirmed: boolean }
+  | { about: "burstDelete"; reason: string; force: boolean; confirmed: boolean }
   | { about: "unlock" };
 
 function remaining(secs: number) {
@@ -24,12 +25,14 @@ function WorkerPool({ machine }: { machine: Machine }) {
   const [label, setLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const worker = status?.workers.find((w) => w.name === machine.name);
+  const isBurst = machine.name.startsWith("burst-");
+  const known = status?.workers.find((w) => w.name === machine.name);
   if (statusError) return <p role="alert">{statusError}</p>;
-  if (!status?.enabled || !worker) return null;
-  const { name, lease } = worker;
+  if (!status?.enabled || (!known && !isBurst)) return null;
+  const name = machine.name;
+  const lease = known?.lease ?? null;
 
-  const run = async (action: Action | "unlock", force = false, confirmed = false) => {
+  const run = async (action: Action | "unlock", force = false, confirmed = false, confirmBurstDelete = false) => {
     setAsking(null);
     setError(null);
     setBusy(true);
@@ -39,9 +42,11 @@ function WorkerPool({ machine }: { machine: Machine }) {
           ? await bridge.poolForceUnlock(name, true)
           : action === "acquire"
             ? await bridge.poolAcquire(name, label.trim() || null, confirmed)
-            : await bridge.poolRelease(name, force, confirmed);
+            : await bridge.poolRelease(name, force, confirmed, confirmBurstDelete);
       if (outcome.kind === "needsConfirmation" && action !== "unlock") {
-        setAsking({ about: "fallback", action, force });
+        setAsking({ about: "fallback", action, force, confirmBurstDelete });
+      } else if (outcome.kind === "confirmBurstDelete") {
+        setAsking({ about: "burstDelete", reason: outcome.reason, force, confirmed });
       } else if (outcome.kind === "leased") {
         if (action === "release") setAsking({ about: "foreign", ...outcome, confirmed });
         else setError(`Leased by ${outcome.host} (${outcome.label})`);
@@ -54,7 +59,9 @@ function WorkerPool({ machine }: { machine: Machine }) {
     }
   };
   const start = (action: Action) =>
-    status.usingFallback ? setAsking({ about: "fallback", action, force: false }) : void run(action);
+    status.usingFallback
+      ? setAsking({ about: "fallback", action, force: false, confirmBurstDelete: false })
+      : void run(action);
   const cancel = () => setAsking(null);
 
   return (
@@ -83,15 +90,15 @@ function WorkerPool({ machine }: { machine: Machine }) {
             </button>
           </>
         )}
+        {(lease || isBurst) && (
+          <button type="button" disabled={busy} onClick={() => start("release")}>
+            {isBurst ? "Release & Delete" : "Pause & Release"}
+          </button>
+        )}
         {lease && (
-          <>
-            <button type="button" disabled={busy} onClick={() => start("release")}>
-              Pause &amp; Release
-            </button>
-            <button type="button" className="destructive" disabled={busy} onClick={() => setAsking({ about: "unlock" })}>
-              Force Unlock…
-            </button>
-          </>
+          <button type="button" className="destructive" disabled={busy} onClick={() => setAsking({ about: "unlock" })}>
+            Force Unlock…
+          </button>
         )}
       </div>
       {error && <p role="alert">{error}</p>}
@@ -99,8 +106,8 @@ function WorkerPool({ machine }: { machine: Machine }) {
       {asking?.about === "fallback" && (
         <ConfirmDialog
           title="Use local locks only?"
-          confirm={asking.action === "acquire" ? "Acquire" : "Pause & Release"}
-          onConfirm={() => void run(asking.action, asking.force, true)}
+          confirm={asking.action === "acquire" ? "Acquire" : isBurst ? "Release & Delete" : "Pause & Release"}
+          onConfirm={() => void run(asking.action, asking.force, true, asking.confirmBurstDelete)}
           onCancel={cancel}
         >
           <p>The lock host is unreachable. Another computer may be using {name}.</p>
@@ -116,6 +123,17 @@ function WorkerPool({ machine }: { machine: Machine }) {
           <p>
             It is leased by {asking.host} ({asking.label}).
           </p>
+        </ConfirmDialog>
+      )}
+      {asking?.about === "burstDelete" && (
+        <ConfirmDialog
+          title={`Delete ${name}?`}
+          confirm="Delete & Release"
+          onConfirm={() => void run("release", asking.force, asking.confirmed, true)}
+          onCancel={cancel}
+        >
+          <p>{asking.reason}</p>
+          <p>The Machine and its disk will be deleted. This cannot be undone.</p>
         </ConfirmDialog>
       )}
       {asking?.about === "unlock" && (

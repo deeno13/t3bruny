@@ -199,6 +199,16 @@ impl fmt::Debug for ProxyRecord {
     }
 }
 
+/// A Burst Fork created by this install of `t3bruny`, paired with the `owner` that created it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedBurst {
+    pub vm_name: String,
+    pub vm_id: String,
+    pub owner: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// A deletion the user confirmed that Bruny has not yet been seen to carry out.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,6 +239,8 @@ pub struct State {
     pub pool_owner: Option<String>,
     /// VM ids of forks not yet given a T3 identity of their own.
     pub pending_forks: BTreeSet<String>,
+    /// Burst Forks this install created, by VM name.
+    pub tracked_bursts: BTreeMap<String, TrackedBurst>,
 }
 
 impl State {
@@ -236,6 +248,7 @@ impl State {
     pub fn forget_machine(&mut self, vm_id: &str) {
         self.stay_awake.remove(vm_id);
         self.pending_forks.remove(vm_id);
+        self.tracked_bursts.retain(|_, b| b.vm_id != vm_id);
         if let Some(record) = self.machines.remove(vm_id) {
             self.retired_ports.insert(record.local_port);
         }

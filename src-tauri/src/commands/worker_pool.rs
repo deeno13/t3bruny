@@ -15,8 +15,25 @@ pub async fn pool_acquire(
     worker: Option<String>,
     label: Option<String>,
     confirm_local_fallback: bool,
+    burst: Option<bool>,
 ) -> Reply<PoolOutcome> {
-    app.pool_acquire(worker.as_deref(), label.as_deref(), confirm_local_fallback)
+    app.pool_acquire(
+        worker.as_deref(),
+        label.as_deref(),
+        confirm_local_fallback,
+        burst.unwrap_or(false),
+    )
+    .await
+    .map_err(text)
+}
+
+#[tauri::command]
+pub async fn pool_burst_fork(
+    app: State<'_, Arc<App>>,
+    label: Option<String>,
+    confirm_local_fallback: bool,
+) -> Reply<PoolOutcome> {
+    app.pool_burst_fork(label.as_deref(), confirm_local_fallback)
         .await
         .map_err(text)
 }
@@ -27,10 +44,16 @@ pub async fn pool_release(
     worker: String,
     force: bool,
     confirm_local_fallback: bool,
+    confirm_burst_delete: Option<bool>,
 ) -> Reply<PoolOutcome> {
-    app.pool_release(&worker, force, confirm_local_fallback)
-        .await
-        .map_err(text)
+    app.pool_release(
+        &worker,
+        force,
+        confirm_local_fallback,
+        confirm_burst_delete.unwrap_or(false),
+    )
+    .await
+    .map_err(text)
 }
 
 #[tauri::command]

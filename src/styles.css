@@ -945,6 +945,16 @@ dialog::backdrop {
   gap: 8px;
 }
 
+.pool-banner {
+  display: grid;
+  gap: 6px;
+}
+
+.pool-banner-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
 .pool-actions input {
   flex: 1;
   min-width: 0;

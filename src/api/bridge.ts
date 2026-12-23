@@ -104,8 +104,19 @@ export interface Bridge {
   setMcpPort(port: number): Promise<McpStatus>;
 
   poolStatus(): Promise<PoolStatus>;
-  poolAcquire(worker: string | null, label: string | null, confirmLocalFallback: boolean): Promise<PoolOutcome>;
-  poolRelease(worker: string, force: boolean, confirmLocalFallback: boolean): Promise<PoolOutcome>;
+  poolAcquire(
+    worker: string | null,
+    label: string | null,
+    confirmLocalFallback: boolean,
+    burst?: boolean,
+  ): Promise<PoolOutcome>;
+  poolBurstFork(label: string | null, confirmLocalFallback: boolean): Promise<PoolOutcome>;
+  poolRelease(
+    worker: string,
+    force: boolean,
+    confirmLocalFallback: boolean,
+    confirmBurstDelete?: boolean,
+  ): Promise<PoolOutcome>;
   poolForceUnlock(worker: string, confirmed: boolean): Promise<PoolOutcome>;
 }
 
