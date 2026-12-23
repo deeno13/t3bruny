@@ -7,6 +7,7 @@ pub mod contracts;
 pub mod cost;
 pub mod events;
 pub mod fleet;
+pub mod launchers;
 pub mod lifecycle;
 pub mod paths;
 pub mod poller;

@@ -3,8 +3,10 @@ import type {
   ActivityItem,
   BillingSummary,
   Catalog,
+  DetectedLaunchers,
   Fleet,
   ForeignLease,
+  Ide,
   MetricsSnapshot,
   NewMachine,
   PauseAllSummary,
@@ -63,6 +65,10 @@ export interface Bridge {
     extraExcludes: string[],
   ): Promise<PushResult>;
   pullFolder(vmId: string, remotePath: string, localPath: string): Promise<PullResult>;
+  detectLaunchers(): Promise<DetectedLaunchers>;
+  launchBrunyDesktop(vmId: string): Promise<string>;
+  launchTerminal(vmId: string): Promise<void>;
+  launchIde(vmId: string, ide: Ide, grantSshConfigConsent: boolean): Promise<void>;
   watchVmMetrics(vmId: string | null): Promise<MetricsSnapshot | null>;
   getActivity(vmId?: string | null, limit?: number): Promise<ActivityItem[]>;
 }

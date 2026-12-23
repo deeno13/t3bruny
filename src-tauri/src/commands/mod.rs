@@ -2,6 +2,7 @@
 //! commands to `handler`.
 
 mod fleet;
+mod launchers;
 mod lifecycle;
 mod port_links;
 mod provision;
@@ -49,6 +50,10 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         provision::get_provisioning,
         sync::push_folder,
         sync::pull_folder,
+        launchers::detect_launchers,
+        launchers::launch_bruny_desktop,
+        launchers::launch_terminal,
+        launchers::launch_ide,
         telemetry::get_vm_metrics,
         telemetry::watch_vm_metrics,
         telemetry::get_activity,

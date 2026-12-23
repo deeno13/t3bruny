@@ -6,6 +6,8 @@ mod catalog;
 mod cli;
 mod events;
 #[cfg(unix)]
+mod launchers;
+#[cfg(unix)]
 mod lifecycle;
 mod live;
 #[cfg(unix)]

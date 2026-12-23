@@ -1,3 +1,5 @@
+import type { PreferredTerminal } from "./launchers";
+
 export type Currency = "USD" | "MYR";
 
 export interface BillingSettings {
@@ -10,7 +12,13 @@ export interface BillingSettings {
   maxRunningRamGb: number;
 }
 
+export interface LauncherSettings {
+  preferredTerminal: PreferredTerminal;
+  sshConfigConsentGranted: boolean;
+}
+
 export interface Settings {
   launchAtLogin: boolean;
   billing: BillingSettings;
+  launchers: LauncherSettings;
 }

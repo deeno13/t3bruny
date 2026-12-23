@@ -10,8 +10,10 @@ it("orders slots by their order, then by file", () => {
 it("finds the slot files", () => {
   expect(detailsPanels.map((s) => s.id)).toContain("./details/overview.panel.tsx");
   expect(detailsPanels.map((s) => s.id)).toContain("./details/adopt.panel.tsx");
+  expect(detailsPanels.map((s) => s.id)).toContain("./details/launchers.panel.tsx");
   expect(detailsPanels.map((s) => s.id)).toContain("./details/telemetry.panel.tsx");
   expect(detailsPanels.map((s) => s.id)).toContain("./details/activity.panel.tsx");
   expect(settingsSections.map((s) => s.id)).toContain("./settings/general.section.tsx");
+  expect(settingsSections.map((s) => s.id)).toContain("./settings/launchers.section.tsx");
   expect(settingsSections.map((s) => s.id)).toContain("./settings/billing.section.tsx");
 });

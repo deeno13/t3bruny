@@ -44,6 +44,11 @@ export const ipc: Bridge = {
     invoke("push_folder", { vmId, localPath, remotePath, extraExcludes }),
   pullFolder: (vmId, remotePath, localPath) =>
     invoke("pull_folder", { vmId, remotePath, localPath }),
+  detectLaunchers: () => invoke("detect_launchers"),
+  launchBrunyDesktop: (vmId) => invoke("launch_bruny_desktop", { vmId }),
+  launchTerminal: (vmId) => invoke("launch_terminal", { vmId }),
+  launchIde: (vmId, ide, grantSshConfigConsent) =>
+    invoke("launch_ide", { vmId, ide, grantSshConfigConsent }),
   watchVmMetrics: (vmId) => invoke("watch_vm_metrics", { vmId }),
   getActivity: (vmId = null, limit = 30) => invoke("get_activity", { vmId, limit }),
 };

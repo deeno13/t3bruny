@@ -10,6 +10,7 @@ use crate::contracts::{LeaseGuard, ProxyRuntime};
 use crate::cost::{self, BillingSummary};
 use crate::events::EventsHub;
 use crate::fleet::{Fleet, FleetView};
+use crate::launchers::LauncherHost;
 use crate::lifecycle::Lifecycle;
 use crate::paths::AppPaths;
 use crate::poller::{self, Cadence};
@@ -93,6 +94,8 @@ pub struct App {
     pub lifecycle: Lifecycle,
     pub catalog: CatalogCache,
     pub(crate) provisioning: Provisioning,
+    /// Process/URL launcher hooks for developer launchers.
+    pub launchers: LauncherHost,
     env: AuthEnv,
     /// Held while looking for the CLI and credentials, so that happens once at a time.
     connection: tokio::sync::Mutex<Connection>,
@@ -134,6 +137,7 @@ impl App {
                 lifecycle: Lifecycle::default(),
                 catalog,
                 provisioning: Provisioning::default(),
+                launchers: LauncherHost::default(),
                 env,
                 connection: Default::default(),
                 fleet: Default::default(),

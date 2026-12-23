@@ -59,11 +59,31 @@ impl Default for BillingSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreferredTerminal {
+    #[default]
+    Auto,
+    Ghostty,
+    ITerm2,
+    TerminalApp,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LauncherSettings {
+    pub preferred_terminal: PreferredTerminal,
+    /// Explicit one-time consent allowing `bruny ssh-config` to add
+    /// `Include ~/.bruny/ssh_config` to `~/.ssh/config`.
+    pub ssh_config_consent_granted: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub launch_at_login: bool,
     pub billing: BillingSettings,
+    pub launchers: LauncherSettings,
 }
 
 /// A credential kept out of debug output.

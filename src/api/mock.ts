@@ -18,6 +18,10 @@ export const DEFAULT_SETTINGS: Settings = {
     maxVms: 3,
     maxRunningRamGb: 16,
   },
+  launchers: {
+    preferredTerminal: "auto",
+    sshConfigConsentGranted: false,
+  },
 };
 
 export function mockMachine(machine: Partial<Machine> & { name: string }): Machine {
@@ -236,6 +240,39 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
       localPath,
       output: "",
     }),
+    detectLaunchers: async () => ({
+      terminals: ["ghostty", "iTerm2", "terminalApp"],
+      resolvedTerminal:
+        topics.settings.launchers.preferredTerminal === "auto"
+          ? "ghostty"
+          : topics.settings.launchers.preferredTerminal,
+      cursor: true,
+      vscode: true,
+    }),
+    launchBrunyDesktop: async (vmId) => {
+      change(vmId, { powerState: "running", status: "running" });
+      return `https://app.bruny.dev/vms/${encodeURIComponent(vmId)}`;
+    },
+    launchTerminal: async (vmId) => change(vmId, { powerState: "running", status: "running" }),
+    launchIde: async (vmId, ide, grantSshConfigConsent) => {
+      const { launchers } = topics.settings;
+      if (!launchers.sshConfigConsentGranted && !grantSshConfigConsent) {
+        const err = {
+          code: "sshConfigConsentRequired" as const,
+          ide,
+          vmName: named(vmId),
+          message: `consent required before running \`bruny ssh-config\` to update ~/.ssh/config for ${ide}`,
+        };
+        throw err;
+      }
+      if (!launchers.sshConfigConsentGranted && grantSshConfigConsent) {
+        send("settings", {
+          ...topics.settings,
+          launchers: { ...launchers, sshConfigConsentGranted: true },
+        });
+      }
+      change(vmId, { powerState: "running", status: "running" });
+    },
     watchVmMetrics: async (vmId) => (vmId && topics.telemetry?.vmId === vmId ? topics.telemetry : null),
     getActivity: async (vmId, limit = 30) =>
       DEFAULT_ACTIVITY.filter((item) => !vmId || item.targetId === vmId).slice(0, limit),
