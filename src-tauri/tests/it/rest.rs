@@ -140,4 +140,31 @@ async fn parses_vm_metrics_across_response_shapes() {
     );
     assert_eq!(m2.ram.iter().map(|p| p.value).collect::<Vec<_>>(), [40.0]);
     assert_eq!(m2.disk.iter().map(|p| p.value).collect::<Vec<_>>(), [55.5]);
+
+    // What Bruny sends.
+    bruny.on(
+        "/v1/vms/vm-3/metrics",
+        200,
+        json!({
+            "interval_seconds": 5,
+            "now": "2026-12-24T06:36:09.799355574Z",
+            "samples": [{
+                "ts": "2026-12-24T06:36:07.988612569Z",
+                "cpu_percent": 1.2,
+                "cpu_count": 4,
+                "mem_used_bytes": 1_297_383_424_i64,
+                "mem_cache_bytes": 1_532_718_592_i64,
+                "mem_total_bytes": 4_112_330_752_i64,
+                "disk_used_bytes": 7_857_664_000_i64,
+                "disk_total_bytes": 42_058_584_064_i64,
+                "load_1": 0.75
+            }],
+            "window_seconds": 900
+        }),
+    );
+    let m3 = client.get_vm_metrics("vm-3").await.unwrap();
+    assert_eq!(m3.cpu[0].value, 1.2);
+    assert_eq!(m3.ram[0].value.round(), 32.0);
+    assert_eq!(m3.disk[0].value.round(), 19.0);
+    assert!(m3.disk[0].timestamp.is_some());
 }

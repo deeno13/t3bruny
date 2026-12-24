@@ -359,7 +359,9 @@ fn parse_vm_metrics(value: &serde_json::Value) -> VmMetrics {
                 .or_else(|| obj.get("memory_percent"))
                 .or_else(|| obj.get("mem"))
                 .or_else(|| obj.get("mem_pct")),
-        ) {
+        )
+        .or_else(|| percent_of_bytes(obj, "mem"))
+        {
             metrics.ram.push(MetricPoint {
                 timestamp,
                 value: v,
@@ -370,7 +372,9 @@ fn parse_vm_metrics(value: &serde_json::Value) -> VmMetrics {
                 .or_else(|| obj.get("disk_pct"))
                 .or_else(|| obj.get("disk_percent"))
                 .or_else(|| obj.get("diskPercent")),
-        ) {
+        )
+        .or_else(|| percent_of_bytes(obj, "disk"))
+        {
             metrics.disk.push(MetricPoint {
                 timestamp,
                 value: v,
@@ -425,8 +429,22 @@ fn extract_percent(value: Option<&serde_json::Value>) -> Option<f64> {
     {
         return Some(pct);
     }
-    let used = obj.get("used").and_then(serde_json::Value::as_f64)?;
-    let total = obj.get("total").and_then(serde_json::Value::as_f64)?;
+    percent_of(obj.get("used"), obj.get("total"))
+}
+
+/// Bruny sends memory and disk as `<name>_used_bytes` and `<name>_total_bytes`.
+fn percent_of_bytes(
+    sample: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Option<f64> {
+    percent_of(
+        sample.get(&format!("{name}_used_bytes")),
+        sample.get(&format!("{name}_total_bytes")),
+    )
+}
+
+fn percent_of(used: Option<&serde_json::Value>, total: Option<&serde_json::Value>) -> Option<f64> {
+    let (used, total) = (used?.as_f64()?, total?.as_f64()?);
     if used.is_finite() && total.is_finite() && total > 0.0 {
         Some((used / total) * 100.0)
     } else {
