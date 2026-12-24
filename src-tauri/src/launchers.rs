@@ -445,11 +445,11 @@ pub fn ide_launch_spec(ide_cli: &Path, vm_name: &str) -> Result<LaunchSpec, Laun
 /// Constructs the Bruny dashboard Desktop URL for a Machine.
 ///
 /// Note: `bruny 0.6.8` has no `desktop` CLI subcommand, so Open Bruny Desktop opens the
-/// Machine's dashboard page in the browser (using the configured `base_url`, defaulting to
+/// Machine's desktop in the browser (using the configured `base_url`, defaulting to
 /// `https://app.bruny.dev`).
 pub fn desktop_url(base_url: &str, vm_id: &str) -> String {
     let base = base_url.trim_end_matches('/');
-    format!("{base}/vms/{}", urlencoding::encode(vm_id))
+    format!("{base}/machines/{}/workspace", urlencoding::encode(vm_id))
 }
 
 fn open_url_spec(url: &str) -> LaunchSpec {

@@ -11,7 +11,7 @@ use t3bruny_lib::clock::Clock;
 use t3bruny_lib::contracts::NoPoolLeaseGuard;
 use t3bruny_lib::launchers::{
     Ide, LaunchSpec, LauncherCommandError, LauncherError, LauncherProbe, LauncherRunner,
-    applescript_quote, attach_shell_command, desktop_url, shell_single_quote, terminal_launch_spec,
+    applescript_quote, attach_shell_command, shell_single_quote, terminal_launch_spec,
 };
 use t3bruny_lib::paths::AppPaths;
 use t3bruny_lib::store::PreferredTerminal;
@@ -303,7 +303,7 @@ async fn bruny_desktop_resumes_paused_vm_first_and_skips_resume_when_running() {
     h.set_paused_resume_sequence("vm-1", "calm-otter");
 
     let url = h.app.launch_bruny_desktop("vm-1").await.unwrap();
-    assert_eq!(url, desktop_url(&h.bruny.url, "vm-1"));
+    assert_eq!(url, format!("{}/machines/vm-1/workspace", h.bruny.url));
     assert_eq!(h.bruny.count("POST /v1/vms/vm-1/actions"), 1);
     assert_eq!(
         h.bruny.bodies("POST /v1/vms/vm-1/actions"),

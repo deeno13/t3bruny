@@ -426,7 +426,7 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
     }),
     launchBrunyDesktop: async (vmId) => {
       change(vmId, { powerState: "running", status: "running" });
-      return `https://app.bruny.dev/vms/${encodeURIComponent(vmId)}`;
+      return `https://app.bruny.dev/machines/${encodeURIComponent(vmId)}/workspace`;
     },
     launchTerminal: async (vmId) => change(vmId, { powerState: "running", status: "running" }),
     launchIde: async (vmId, ide, grantSshConfigConsent) => {
