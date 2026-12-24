@@ -7,6 +7,7 @@ mod fork_hygiene;
 pub(crate) mod remote;
 mod version;
 
+pub(crate) use create::forked_machines;
 pub use create::{CreatedMachine, NewMachine};
 
 use crate::app::App;

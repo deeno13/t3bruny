@@ -4,7 +4,7 @@ use crate::app::App;
 use crate::bruny::{BrunyCli, PowerState, Vm};
 use crate::contracts::Transport;
 use crate::process;
-use crate::provision::CreatedMachine;
+use crate::provision::{CreatedMachine, forked_machines};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
@@ -39,14 +39,6 @@ pub struct Snapshot {
     pub expires_at: Option<String>,
     /// How many machines were made from it.
     pub machines: u32,
-}
-
-/// `fork --json` prints one machine, or an array of them.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Forked {
-    Many(Vec<CreatedMachine>),
-    One(CreatedMachine),
 }
 
 enum Source<'a> {
@@ -150,17 +142,7 @@ impl App {
         let printed = process::run(cmd, "", WORK_TIMEOUT).await;
         // Also after a failure, which may have left some machines made.
         self.refresh_fleet().await;
-        let machines = match serde_json::from_str(&printed?)
-            .context("Bruny forked, but t3bruny does not understand its answer")?
-        {
-            Forked::Many(machines) => machines,
-            Forked::One(machine) => vec![machine],
-        };
-        ensure!(
-            !machines.is_empty(),
-            "Bruny made no Machine: the account's credit or limits, or the room on the host, \
-             stopped it"
-        );
+        let machines = forked_machines(&printed?)?;
         // Each carries a copy of a T3 identity until it is set up, whenever that is.
         self.store.update(|state| {
             state

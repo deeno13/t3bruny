@@ -1,6 +1,6 @@
 //! The Worker Pool against `bruny-pool`'s own lock script, both ways over one lock directory.
 
-use crate::support::{KEY, MockBruny, fake_cli, fake_executable, page, vm};
+use crate::support::{KEY, MockBruny, fake_cli, fake_executable, forked, page, vm};
 use chrono::DateTime;
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -343,8 +343,8 @@ impl Desktop {
         fake_cli(&self.root.path().join("bin"), &script);
     }
 
-    fn fork_answer(&self, value: Value) {
-        fs::write(self.root.path().join("fork-out.json"), value.to_string()).unwrap();
+    fn fork_answer(&self, machines: &[(&str, &str)]) {
+        fs::write(self.root.path().join("fork-out.json"), forked(machines)).unwrap();
     }
 
     fn cli_log(&self) -> Vec<String> {
@@ -656,7 +656,7 @@ async fn burst_fork_needs_confirmation_under_local_fallback() {
     desktop.fake_fork_cli();
     desktop.machines(&["worker-01"], "running");
     let burst_name = "burst-1224-020000";
-    desktop.fork_answer(json!({ "id": "vm-burst-1", "name": burst_name }));
+    desktop.fork_answer(&[("vm-burst-1", burst_name)]);
 
     let outcome = desktop
         .app
@@ -686,7 +686,7 @@ async fn burst_fork_tracks_owner_pending_forks_and_acquires_lease_via_pool_acqui
     });
     desktop.machines(&["worker-01"], "running");
     desktop.leased_by("worker-01", "laptop");
-    desktop.fork_answer(json!({ "id": "vm-burst-1", "name": expected_name }));
+    desktop.fork_answer(&[("vm-burst-1", expected_name)]);
 
     let outcome = desktop
         .app
@@ -724,7 +724,7 @@ async fn release_auto_deletes_tracked_owned_burst_fork_after_restart() {
     let desktop = Desktop::with_clock("", FakeClock::new(stamp)).await;
     desktop.fake_fork_cli();
     desktop.machines(&["worker-01"], "running");
-    desktop.fork_answer(json!({ "id": "vm-burst-1", "name": burst_name }));
+    desktop.fork_answer(&[("vm-burst-1", burst_name)]);
 
     let created = desktop
         .app

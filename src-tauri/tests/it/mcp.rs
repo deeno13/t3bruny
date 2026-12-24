@@ -795,7 +795,8 @@ async fn takes_a_snapshot_and_forks_it() {
     desktop.cli(
         r#"case "$1" in
   snapshot) echo '{"id":"snap-1","name":"dev-golden"}' ;;
-  fork) echo '[{"id":"vm-2","name":"copy-1"},{"id":"vm-3","name":"copy-2"}]' ;;
+  fork) printf '%s\n' 'copy-1 is running (4s).' 'copy-2 is running (4s).' \
+    '[{"id":"vm-2","name":"copy-1"},{"id":"vm-3","name":"copy-2"}]' ;;
 esac"#,
     );
     let (_server, address) = desktop.serve().await;

@@ -161,3 +161,21 @@ pub async fn until(what: &str, condition: impl Fn() -> bool) {
     }
     panic!("timed out waiting for {what}");
 }
+
+/// What `bruny 0.6.8` prints for `fork --json`: a line for each machine, then one object or an
+/// array of them.
+pub fn forked(machines: &[(&str, &str)]) -> String {
+    let lines: String = machines
+        .iter()
+        .map(|(_, name)| format!("{name} is running (4s).\n"))
+        .collect();
+    let machines: Vec<Value> = machines
+        .iter()
+        .map(|(id, name)| vm(id, name, "running"))
+        .collect();
+    let json = match &machines[..] {
+        [machine] => serde_json::to_string_pretty(machine),
+        machines => serde_json::to_string_pretty(machines),
+    };
+    format!("{lines}{}\n", json.unwrap())
+}

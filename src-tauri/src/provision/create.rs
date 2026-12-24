@@ -117,3 +117,32 @@ async fn order(cli: &BrunyCli, new: &NewMachine) -> Result<CreatedMachine> {
     serde_json::from_str(&printed)
         .context("Bruny made a Machine, but t3bruny does not understand its answer")
 }
+
+/// `fork --json` prints one machine, or an array of them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Forked {
+    Many(Vec<CreatedMachine>),
+    One(CreatedMachine),
+}
+
+/// The machines `fork --json` made, at least one. A line such as `calm-otter is running (4s).`
+/// for each comes before the JSON.
+pub(crate) fn forked_machines(printed: &str) -> Result<Vec<CreatedMachine>> {
+    let json: String = printed
+        .lines()
+        .skip_while(|line| !line.starts_with(['{', '[']))
+        .collect();
+    let machines = match serde_json::from_str(&json)
+        .context("Bruny forked, but t3bruny does not understand its answer")?
+    {
+        Forked::Many(machines) => machines,
+        Forked::One(machine) => vec![machine],
+    };
+    ensure!(
+        !machines.is_empty(),
+        "Bruny made no Machine: the account's credit or limits, or the room on the host, \
+         stopped it"
+    );
+    Ok(machines)
+}

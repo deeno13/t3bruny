@@ -8,13 +8,13 @@ use crate::bruny::{PowerState, Vm};
 use crate::contracts::{LeaseCheck, LeaseGuard};
 use crate::lifecycle::{PauseOptions, PauseOutcome};
 use crate::process;
-use crate::provision::CreatedMachine;
+use crate::provision::forked_machines;
 use crate::store::{TrackedBurst, WorkerPoolSettings};
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use chrono::DateTime;
 use lock_store::{Acquire, Holder, LockStore, Opened, Release};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::ffi::OsString;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -23,14 +23,6 @@ use std::time::Duration;
 const DEFAULT_LABEL: &str = "t3bruny";
 /// `bruny fork` returns once Bruny has finished creating the Machine.
 const BURST_FORK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-
-/// `fork --json` prints one Machine, or an array of them.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Forked {
-    Many(Vec<CreatedMachine>),
-    One(CreatedMachine),
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -259,16 +251,7 @@ impl App {
         let printed = process::run(cmd, "", BURST_FORK_TIMEOUT).await;
         // Also after a failure, which may have left a Machine made.
         self.refresh_fleet().await;
-        let machines = match serde_json::from_str(&printed?)
-            .context("Bruny forked, but t3bruny does not understand its answer")?
-        {
-            Forked::Many(machines) => machines,
-            Forked::One(machine) => vec![machine],
-        };
-        let machine = machines.into_iter().next().context(
-            "Bruny made no Machine: the account's credit or limits, or the room on the host, \
-             stopped it",
-        )?;
+        let machine = forked_machines(&printed?)?.remove(0);
         check_worker(&machine.name)?;
         let created_at = self.clock.now();
         // Record both `pending_forks` (for T3 identity hygiene) and `tracked_bursts` (for safe

@@ -1,7 +1,7 @@
 //! Snapshots, Instant Fork and Time-Travel Restore, against the machines of the provisioning tests.
 
 use crate::provision::{DESKTOP, Desktop};
-use crate::support::{page, until, vm};
+use crate::support::{forked, page, until, vm};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -32,6 +32,11 @@ impl Desktop {
     /// What the fake `bruny` prints.
     fn answers(&self, file: &str, answer: Value) {
         std::fs::write(self.root.path().join(file), answer.to_string()).unwrap();
+    }
+
+    /// What the fake `bruny fork` prints.
+    fn forks(&self, machines: &[(&str, &str)]) {
+        std::fs::write(self.root.path().join("forked.json"), forked(machines)).unwrap();
     }
 
     /// Lists these as the fleet.
@@ -123,7 +128,7 @@ async fn forking_a_t3_managed_machine_gives_the_fork_an_identity_of_its_own() {
         ("vm-1", "calm-otter", "running"),
         ("vm-2", "otter-two", "running"),
     ]);
-    desktop.answers("forked.json", json!({ "id": "vm-2", "name": "otter-two" }));
+    desktop.forks(&[("vm-2", "otter-two")]);
 
     let made = desktop
         .app
@@ -167,10 +172,7 @@ async fn a_fork_of_a_snapshot_stays_a_fork_until_it_has_its_identity() {
     let fork = desktop.with_t3("vm-2", "child-1", DESKTOP, "env-9");
     fork.write("host", "127.0.0.1\n");
     desktop.lists(&[("vm-2", "child-1", "running")]);
-    desktop.answers(
-        "forked.json",
-        json!([{ "id": "vm-2", "name": "child-1" }, { "id": "vm-3", "name": "child-2" }]),
-    );
+    desktop.forks(&[("vm-2", "child-1"), ("vm-3", "child-2")]);
 
     let made = desktop
         .app
