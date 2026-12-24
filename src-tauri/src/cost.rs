@@ -74,7 +74,6 @@ pub fn estimate_cost(
         .expect("midnight is valid")
         .and_utc();
 
-    let vm_map: HashMap<&str, &Vm> = vms.iter().map(|vm| (vm.id.as_str(), vm)).collect();
     let mut plan_by_vm: HashMap<String, String> = vms
         .iter()
         .map(|vm| (vm.id.clone(), vm.plan.clone()))
@@ -87,6 +86,7 @@ pub fn estimate_cost(
         .filter(|e| e.target_type == "vm" && e.target_id.is_some())
         .collect();
     ordered.sort_by_key(|e| e.created_at);
+    let oldest = ordered.first().map_or(month_start, |e| e.created_at);
 
     let mut running_since: HashMap<String, DateTime<Utc>> = HashMap::new();
     let mut saw_event: HashMap<String, bool> = HashMap::new();
@@ -110,7 +110,7 @@ pub fn estimate_cost(
         let Some(transition) = classify_transition(&event.action) else {
             continue;
         };
-        saw_event.insert(vm_id.to_owned(), true);
+        let seen_before = saw_event.insert(vm_id.to_owned(), true).is_some();
         match transition {
             Transition::Start => {
                 running_since
@@ -118,12 +118,15 @@ pub fn estimate_cost(
                     .or_insert(event.created_at);
             }
             Transition::Stop => {
-                let start = running_since.remove(vm_id).unwrap_or_else(|| {
-                    vm_map
-                        .get(vm_id)
-                        .map(|vm| vm.created_at.max(month_start))
-                        .unwrap_or(month_start)
-                });
+                let start = match running_since.remove(vm_id) {
+                    Some(start) => start,
+                    // Bruny logs a stop as `vm.stop` and `vm.stop.succeeded`, and may delete a
+                    // machine that is stopped already.
+                    None if seen_before => continue,
+                    // Its start is older than the events: all they show is that it ran since the
+                    // oldest of them.
+                    None => oldest,
+                };
                 intervals.push((vm_id.to_owned(), start, event.created_at));
             }
         }
@@ -234,6 +237,8 @@ pub(crate) fn classify_transition(action: &str) -> Option<Transition> {
     match action {
         "vm.create"
         | "vm.create.succeeded"
+        | "vm.fork"
+        | "vm.fork.succeeded"
         | "vm.start"
         | "vm.start.succeeded"
         | "vm.resume"
@@ -369,6 +374,56 @@ mod tests {
         assert_close(est.month, est.month_usd * 4.5);
         assert_eq!(est.currency, Currency::Myr);
         assert_eq!(est.billing_url, BILLING_URL);
+    }
+
+    #[test]
+    fn a_run_counts_once_however_many_events_end_it() {
+        let billing = BillingSettings::default();
+        let now = dt("2026-12-24T12:00:00Z");
+        let vms = vec![make_vm(
+            "vm-1",
+            "medium-8g",
+            "stopped",
+            "2026-12-01T00:00:00Z",
+        )];
+        let hours = |events: &[Arc<BrunyEvent>]| {
+            let estimate = estimate_cost(events, &vms, &billing, now);
+            estimate.running_hours_month
+        };
+
+        // Woken and Paused, as Bruny logs it.
+        assert_close(
+            hours(&[
+                ev("e1", "vm-1", "vm.start", "2026-12-24T08:00:00Z"),
+                ev("e2", "vm-1", "vm.start.succeeded", "2026-12-24T08:00:04Z"),
+                ev("e3", "vm-1", "vm.stop", "2026-12-24T09:00:00Z"),
+                ev("e4", "vm-1", "vm.stop.succeeded", "2026-12-24T09:00:30Z"),
+            ]),
+            1.0,
+        );
+        // A fork, Paused and later deleted.
+        assert_close(
+            hours(&[
+                ev("e1", "vm-2", "vm.fork", "2026-12-24T08:00:00Z"),
+                ev("e2", "vm-2", "vm.fork.succeeded", "2026-12-24T08:00:04Z"),
+                ev("e3", "vm-2", "vm.stop", "2026-12-24T09:00:00Z"),
+                ev("e4", "vm-2", "vm.stop.succeeded", "2026-12-24T09:00:30Z"),
+                ev("e5", "vm-2", "vm.delete", "2026-12-24T11:00:00Z"),
+                ev("e6", "vm-2", "vm.delete.succeeded", "2026-12-24T11:00:01Z"),
+            ]),
+            1.0,
+        );
+        // Started before the oldest event, one still there and one deleted.
+        assert_close(
+            hours(&[
+                ev("e1", "vm-1", "vm.exec", "2026-12-24T08:00:00Z"),
+                ev("e2", "vm-1", "vm.stop", "2026-12-24T09:00:00Z"),
+                ev("e3", "vm-1", "vm.stop.succeeded", "2026-12-24T09:00:30Z"),
+                ev("e4", "vm-2", "vm.delete", "2026-12-24T10:00:00Z"),
+                ev("e5", "vm-2", "vm.delete.succeeded", "2026-12-24T10:00:01Z"),
+            ]),
+            3.0,
+        );
     }
 
     #[test]
