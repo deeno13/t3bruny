@@ -409,7 +409,7 @@ async fn ide_launch_gates_ssh_config_behind_persisted_consent_and_resumes_first(
     assert_eq!(h.runner.spawns()[0].program, h.bin_dir.join("cursor"));
     assert_eq!(
         h.runner.spawns()[0].args,
-        vec!["--remote", "ssh-remote+calm-otter"]
+        vec!["--new-window", "--remote", "ssh-remote+calm-otter"]
     );
     assert!(h.runner.events()[0].contains("(resumed=true)"));
 
@@ -423,6 +423,6 @@ async fn ide_launch_gates_ssh_config_behind_persisted_consent_and_resumes_first(
     assert_eq!(h.runner.spawns()[1].program, h.bin_dir.join("code"));
     assert_eq!(
         h.runner.spawns()[1].args,
-        vec!["--remote", "ssh-remote+calm-otter"]
+        vec!["--new-window", "--remote", "ssh-remote+calm-otter"]
     );
 }

@@ -438,7 +438,12 @@ pub fn ide_launch_spec(ide_cli: &Path, vm_name: &str) -> Result<LaunchSpec, Laun
     let name = validate_vm_name(vm_name)?;
     Ok(LaunchSpec {
         program: ide_cli.to_owned(),
-        args: vec!["--remote".into(), format!("ssh-remote+{name}").into()],
+        // Without `--new-window`, nothing opens if the IDE already has a window.
+        args: vec![
+            "--new-window".into(),
+            "--remote".into(),
+            format!("ssh-remote+{name}").into(),
+        ],
     })
 }
 
