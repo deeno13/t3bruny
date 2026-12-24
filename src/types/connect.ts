@@ -22,6 +22,8 @@ export interface LoginView {
 export interface ConnectStatus {
   vmId: string;
   connectEnabled: boolean;
+  /** Why other devices cannot reach the Machine although T3 Connect is on. */
+  problem: string | null;
   agents: AgentLoginStatus[];
   login: LoginView | null;
 }

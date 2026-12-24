@@ -60,6 +60,20 @@ describe("T3 Connect panel", () => {
     await waitFor(() => expect(toggle.checked).toBe(false));
   });
 
+  it("says why T3 Connect doesn't work, and can be turned off", async () => {
+    const bridge = managed();
+    const enabled = await bridge.enableT3Connect("vm-calm-otter");
+    bridge.getConnectStatus = async () => ({ ...enabled, problem: "No tunnel left." });
+    await openDetails(bridge);
+
+    expect((await screen.findByRole("alert")).textContent).toBe("No tunnel left.");
+    const toggle = screen.getByRole("switch", { name: "T3 Connect" }) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    await userEvent.click(toggle);
+    await waitFor(() => expect(toggle.checked).toBe(false));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("shows pending approval URL and supports cancellation", async () => {
     const bridge = managed();
     const cancel = vi.spyOn(bridge, "cancelSignIn");
@@ -74,6 +88,7 @@ describe("T3 Connect panel", () => {
       bridge.send("connect", {
         vmId,
         connectEnabled: false,
+        problem: null,
         agents: [
           { provider: "claude", source: "dashboard", needsSignIn: false },
           { provider: "codex", source: "none", needsSignIn: true },
@@ -90,6 +105,7 @@ describe("T3 Connect panel", () => {
     bridge.send("connect", {
       vmId: "vm-calm-otter",
       connectEnabled: false,
+      problem: null,
       agents: [
         { provider: "claude", source: "dashboard", needsSignIn: false },
         { provider: "codex", source: "none", needsSignIn: true },
@@ -111,6 +127,7 @@ describe("T3 Connect panel", () => {
     resolveEnable({
       vmId: "vm-calm-otter",
       connectEnabled: false,
+      problem: null,
       agents: [],
       login: null,
     });
@@ -122,6 +139,7 @@ describe("T3 Connect panel", () => {
     bridge.getConnectStatus = async (vmId) => ({
       vmId,
       connectEnabled: false,
+      problem: null,
       agents: [],
       login: { kind: "t3Connect", step: "finishing", approvalUrl: null },
     });
@@ -137,6 +155,7 @@ describe("T3 Connect panel", () => {
     bridge.getConnectStatus = async (vmId) => ({
       vmId,
       connectEnabled: false,
+      problem: null,
       agents: [
         { provider: "claude", source: "dashboard", needsSignIn: false },
         { provider: "codex", source: "none", needsSignIn: true },

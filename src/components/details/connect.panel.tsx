@@ -99,6 +99,8 @@ function ConnectPanel({ machine }: { machine: Machine }) {
         />
       </div>
 
+      {status?.problem && !busy && <p role="alert">{status.problem}</p>}
+
       {login && (
         <div className="connect-login" role="status">
           <div className="connect-login-info">

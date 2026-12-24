@@ -37,6 +37,11 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(11 * 60);
 const UP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const API_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// `t3 connect status` tests the tunnel from outside.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(45);
+/// T3 sets the link up in the background after it restarts.
+const CHECKS_AFTER_ENABLE: u32 = 10;
+const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 static NEXT_LOGIN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -91,6 +96,8 @@ pub struct LoginView {
 pub struct ConnectStatus {
     pub vm_id: String,
     pub connect_enabled: bool,
+    /// Why other devices cannot reach the Machine although T3 Connect is on, as last checked.
+    pub problem: Option<String>,
     pub agents: Vec<AgentLoginStatus>,
     pub login: Option<LoginView>,
 }
@@ -150,6 +157,7 @@ struct ActiveLogin {
 pub struct ConnectManager {
     active: Mutex<HashMap<String, ActiveLogin>>,
     agents: Mutex<HashMap<String, Vec<AgentLoginStatus>>>,
+    problems: Mutex<HashMap<String, String>>,
 }
 
 impl ConnectManager {
@@ -209,6 +217,18 @@ impl ConnectManager {
             .lock()
             .unwrap()
             .insert(vm_id.to_owned(), statuses);
+    }
+
+    fn problem(&self, vm_id: &str) -> Option<String> {
+        self.problems.lock().unwrap().get(vm_id).cloned()
+    }
+
+    fn set_problem(&self, vm_id: &str, problem: Option<String>) {
+        let mut problems = self.problems.lock().unwrap();
+        match problem {
+            Some(problem) => problems.insert(vm_id.to_owned(), problem),
+            None => problems.remove(vm_id),
+        };
     }
 
     /// Signals cancellation for the active sign-in on `vm_id`, if any.
@@ -373,6 +393,7 @@ impl App {
         ConnectStatus {
             vm_id: vm_id.to_owned(),
             connect_enabled,
+            problem: self.connect.problem(vm_id).filter(|_| connect_enabled),
             agents: self.connect.cached_agents(vm_id),
             login: self.connect.login_view(vm_id),
         }
@@ -396,6 +417,10 @@ impl App {
                                 record.name
                             );
                         }
+                    }
+                    // Only one that is known: right after a wake, T3 is still connecting.
+                    if self.connect_snapshot(vm_id).problem.is_some() {
+                        self.check_connect(&cli, &vm).await;
                     }
                 }
                 Ok(_) => {
@@ -421,6 +446,7 @@ impl App {
     /// 3. Runs `t3 up --connect --headless --yes`.
     /// 4. Sets `holdWebhooksWhileOffline: true` via `/api/connect/*` over the tunnel.
     /// 5. Persists `connect_enabled = true` on `MachineRecord`.
+    /// 6. Checks that other devices can reach the Machine, and says why not in `problem`.
     pub async fn enable_t3_connect(&self, vm_id: &str) -> Result<ConnectStatus> {
         let record = self
             .store
@@ -470,8 +496,12 @@ impl App {
             // Reconcile if T3 explicitly reports Connect is still off; otherwise stay fail-safe true.
             if self.probe_connect_enabled(&cli, &vm).await == Some(false) {
                 let _ = self.set_connect_enabled(vm_id, false);
+                return Err(err).context("T3 Connect setup failed");
             }
-            return Err(err).context("T3 Connect setup failed");
+            // It also fails when it is on but not reachable, which T3 explains when asked.
+            if self.check_connect(&cli, &vm).await.is_none() {
+                return Err(err).context("T3 Connect setup failed");
+            }
         }
 
         let token = record
@@ -479,6 +509,12 @@ impl App {
             .upstream_token
             .context("T3 Code is not set up on this Machine yet")?;
         self.configure_hold_webhooks(vm_id, &token).await?;
+        for _ in 0..CHECKS_AFTER_ENABLE {
+            if self.check_connect(&cli, &vm).await != Some(Reach::Unreachable) {
+                break;
+            }
+            tokio::time::sleep(CHECK_INTERVAL).await;
+        }
 
         drop(_guard);
         Ok(self.connect_snapshot(vm_id))
@@ -528,8 +564,19 @@ impl App {
             entry.connect_enabled = enabled;
             Ok(())
         })?;
+        self.connect.set_problem(vm_id, None);
         self.emit("fleet", &self.fleet());
         Ok(())
+    }
+
+    /// Asks T3 whether other devices can reach the Machine and notes why not; `None` if it does not
+    /// say.
+    async fn check_connect(&self, cli: &crate::bruny::BrunyCli, vm: &Vm) -> Option<Reach> {
+        let cmd = cli.background_command("exec", [vm.name.as_str(), "--", CONNECT_CHECK_SCRIPT]);
+        let output = process::run(cmd, "", CHECK_TIMEOUT).await.ok()?;
+        let (problem, reach) = connect_problem(&output)?;
+        self.connect.set_problem(&vm.id, problem);
+        Some(reach)
     }
 
     async fn probe_connect_enabled(&self, cli: &crate::bruny::BrunyCli, vm: &Vm) -> Option<bool> {
@@ -634,6 +681,40 @@ impl App {
         .context("could not enable holdWebhooksWhileOffline")?;
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// Reachable, or refused for a reason that waiting does not change.
+    Settled,
+    /// Not reachable, which may still change.
+    Unreachable,
+}
+
+/// What `CONNECT_CHECK_SCRIPT` printed, in words for the user.
+fn connect_problem(output: &str) -> Option<(Option<String>, Reach)> {
+    let mut lines = output.lines().map(str::trim);
+    let status = lines
+        .clone()
+        .find_map(|l| l.strip_prefix("t3bruny:connect="))?;
+    let status: Value = serde_json::from_str(status).ok()?;
+    let reachability = &status["reachability"];
+    if reachability["status"] == "reachable" {
+        return Some((None, Reach::Settled));
+    }
+    if reachability["cause"] == "not_linked" && lines.any(|l| l == "t3bruny:limit") {
+        let problem = "Your T3 account has no T3 Connect tunnel left. Unlink an environment you \
+                       don't use in T3 Connect, then turn this off and on again.";
+        return Some((Some(problem.to_owned()), Reach::Settled));
+    }
+    if status["desired"] != true {
+        return None;
+    }
+    let reason = reachability["reason"]
+        .as_str()
+        .unwrap_or("T3 Code did not answer.");
+    let problem = format!("Other devices can't reach this Machine. {reason}");
+    Some((Some(problem), Reach::Unreachable))
 }
 
 async fn connect_api(
@@ -759,6 +840,15 @@ t3="$HOME/.local/bin/t3"
 [ -x "$t3" ] || t3="$(command -v t3 || echo "$t3")"
 printf 't3bruny:t3=%s\n' "$("$t3" status --json 2>/dev/null </dev/null | tr -d '\n' || true)""#;
 
+const CONNECT_CHECK_SCRIPT: &str = r#"export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+t3="$HOME/.local/bin/t3"
+[ -x "$t3" ] || t3="$(command -v t3 || echo "$t3")"
+printf 't3bruny:connect=%s\n' "$("$t3" connect status --json 2>/dev/null </dev/null | tr -d '\n' || true)"
+# T3 only logs that the account has no tunnel left. Since it last started:
+awk '/Listening on http/ { limit = 0 }
+  /managed tunnel limit reached/ { limit = 1 }
+  END { if (limit) print "t3bruny:limit" }' "$HOME/.t3/userdata/logs/boot-service.log" 2>/dev/null || true"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,10 +876,42 @@ mod tests {
             CONNECT_UP_SCRIPT.to_owned(),
             CONNECT_DOWN_SCRIPT.to_owned(),
             CONNECT_STATUS_SCRIPT.to_owned(),
+            CONNECT_CHECK_SCRIPT.to_owned(),
         ] {
             let lower = script.to_lowercase();
             assert!(!lower.contains("abx_"));
             assert!(!lower.contains("bruny_api_key"));
         }
+    }
+
+    #[test]
+    fn a_link_t3_could_not_set_up_is_explained() {
+        let check = |reachability: Value, rest: &str| {
+            let status = json!({"desired": true, "reachability": reachability});
+            connect_problem(&format!("t3bruny:connect={status}\n{rest}"))
+        };
+        let reachable = json!({"status": "reachable", "readyConnections": 4});
+        assert_eq!(check(reachable, ""), Some((None, Reach::Settled)));
+        let not_linked = json!({
+            "status": "unreachable",
+            "cause": "not_linked",
+            "reason": "The server has not set up a T3 Connect tunnel.",
+            "fix": "Run `t3 connect`, then restart T3 Code so it applies the link.",
+        });
+        let (problem, reach) = check(not_linked.clone(), "t3bruny:limit\n").unwrap();
+        assert!(problem.unwrap().contains("Unlink an environment"));
+        assert_eq!(reach, Reach::Settled);
+        let (problem, reach) = check(not_linked, "").unwrap();
+        assert!(
+            problem
+                .unwrap()
+                .contains("has not set up a T3 Connect tunnel")
+        );
+        assert_eq!(reach, Reach::Unreachable);
+        let (problem, _) = check(Value::Null, "").unwrap();
+        assert!(problem.unwrap().contains("did not answer"));
+        let off = r#"t3bruny:connect={"desired":false,"reachability":null}"#;
+        assert_eq!(connect_problem(off), None);
+        assert_eq!(connect_problem("t3bruny:connect=\n"), None);
     }
 }

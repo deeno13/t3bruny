@@ -198,6 +198,7 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
     const initial: ConnectStatus = {
       vmId,
       connectEnabled: false,
+      problem: null,
       agents: [
         { provider: "claude", source: "unknown", needsSignIn: false },
         { provider: "codex", source: "unknown", needsSignIn: false },

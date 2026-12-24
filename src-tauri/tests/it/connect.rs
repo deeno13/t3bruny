@@ -473,6 +473,40 @@ esac"#
 }
 
 #[tokio::test]
+async fn enabling_at_the_tunnel_limit_says_so_and_can_be_turned_off() {
+    let (mock_t3_port, _mock_t3) = start_mock_t3().await;
+    // `t3 up` waits for the tunnel in vain, then fails with Connect left on.
+    let cli_script = r#"case "$*" in
+  *"connect login --headless"*)
+    echo "Approve here: https://t3.codes/connect/approve?code=LIMIT-1"
+    ;;
+  *"up --connect --headless --yes"*)
+    exit 1
+    ;;
+  *"connect status --json"*)
+    echo 't3bruny:connect={"desired":true,"linked":false,"reachability":{"status":"unreachable","cause":"not_linked","reason":"The server has not set up a T3 Connect tunnel."}}'
+    echo 't3bruny:limit'
+    ;;
+  *"status --json"*)
+    echo 't3bruny:t3={"connect":{"enabled":true}}'
+    ;;
+esac"#;
+    let rig = Rig::new("running", cli_script, &tcp_forward_ssh_script(mock_t3_port)).await;
+
+    let status = rig.app.enable_t3_connect(VM).await.unwrap();
+    assert!(status.connect_enabled);
+    let problem = status.problem.unwrap();
+    assert!(problem.contains("Unlink an environment"), "{problem}");
+    // Still there when the popover is opened again.
+    let status = rig.app.get_connect_status(VM).await.unwrap();
+    assert_eq!(status.problem, Some(problem));
+
+    let status = rig.app.disable_t3_connect(VM).await.unwrap();
+    assert!(!status.connect_enabled);
+    assert_eq!(status.problem, None);
+}
+
+#[tokio::test]
 async fn disabling_t3_connect_refuses_a_paused_machine() {
     let rig = Rig::new("stopped", "exit 0", "exit 0").await;
     rig.app
