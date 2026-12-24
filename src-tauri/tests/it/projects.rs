@@ -76,6 +76,7 @@ struct FakeUpstream {
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     active_project_id: Arc<Mutex<String>>,
     clone_outcome: Arc<Mutex<Value>>,
+    refuses_switch: Arc<Mutex<bool>>,
 }
 
 impl FakeUpstream {
@@ -84,6 +85,7 @@ impl FakeUpstream {
             calls: Arc::new(Mutex::new(Vec::new())),
             active_project_id: Arc::new(Mutex::new(String::new())),
             clone_outcome: Arc::new(Mutex::new(json!({ "phase": "done" }))),
+            refuses_switch: Arc::default(),
         }
     }
 
@@ -95,6 +97,7 @@ impl FakeUpstream {
                 "phase": "failed",
                 "error": error,
             }))),
+            refuses_switch: Arc::default(),
         }
     }
 
@@ -190,11 +193,17 @@ async fn handle_rpc(upstream: FakeUpstream, mut socket: WebSocket) {
                 });
                 let _ = socket.send(Message::Text(chunk.to_string().into())).await;
             }
-            "projects.writeFile" => {
+            "vcs.switchRef" | "projects.writeFile" => {
+                let refused = *upstream.refuses_switch.lock().unwrap() && tag == "vcs.switchRef";
+                let exit = if refused {
+                    json!({"_tag": "Failure", "cause": [{"error": {"message": "no such ref"}}]})
+                } else {
+                    json!({"_tag": "Success", "value": {}})
+                };
                 let reply = json!({
                     "_tag": "Exit",
                     "requestId": req_id,
-                    "exit": { "_tag": "Success", "value": {} }
+                    "exit": exit
                 });
                 let _ = socket.send(Message::Text(reply.to_string().into())).await;
             }
@@ -295,7 +304,8 @@ async fn inspect_reports_error_for_unpushed_branch_and_missing_origin() {
             "https://github.com/org/no-origin.git",
         ],
     );
-    git(&repo, &["checkout", "-b", "feat/unpushed"]);
+    // Git makes it track `origin/main`, which does not push it.
+    git(&repo, &["checkout", "-b", "feat/unpushed", "origin/main"]);
     fs::write(repo.join("file.txt"), "local only\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-m", "local commit"]);
@@ -396,6 +406,44 @@ async fn add_project_clones_and_writes_scrubbed_env_without_mutating_local_file(
 
     // Local .env on disk must remain 100% untouched byte-for-byte.
     assert_eq!(fs::read_to_string(&env_path).unwrap(), raw_env);
+}
+
+#[tokio::test]
+async fn add_project_checks_out_the_local_branch_before_it_copies_env_files() {
+    let bruny = MockBruny::start().await;
+    let upstream = FakeUpstream::new_done();
+    let port = upstream.start().await;
+    let (root, app) = setup_app(&bruny, "running", true, port).await;
+
+    let repo = pushed_repo(root.path(), "branched", "git@github.com:org/branched.git");
+    git(&repo, &["checkout", "-b", "feat/title"]);
+    git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/feat/title", "HEAD"],
+    );
+    fs::write(repo.join(".env"), "PORT=8080\n").unwrap();
+
+    let result = app.add_project(VM_ID, &repo, true).await.unwrap();
+    assert_eq!(result.branch, "feat/title");
+    let switch = json!({"cwd": "~/work/branched", "refName": "origin/feat/title"});
+    assert_eq!(upstream.calls_for("vcs.switchRef"), [switch]);
+    let tags: Vec<_> = upstream
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.0.clone())
+        .collect();
+    assert_eq!(tags[2..], ["vcs.switchRef", "projects.writeFile"]);
+
+    *upstream.refuses_switch.lock().unwrap() = true;
+    let err = app.add_project(VM_ID, &repo, true).await.unwrap_err();
+    assert!(
+        matches!(err, ProjectError::BranchNotCheckedOut { .. }),
+        "got {err:?}"
+    );
+    assert!(err.to_string().contains("feat/title"));
+    assert_eq!(upstream.calls_for("projects.writeFile").len(), 1);
 }
 
 #[tokio::test]

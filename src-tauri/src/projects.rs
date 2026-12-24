@@ -1,7 +1,7 @@
 //! Git-backed Add Project for T3-Managed Machines (ADR-0002, ADR-0006):
 //! inspects a local Git repo, strips credentials and normalizes SSH remotes to HTTPS, verifies
 //! the active branch is pushed to `origin`, drives T3's `projectClone.start` +
-//! `subscribeProjectClones`, and optionally transfers `.env` files via `projects.writeFile`
+//! `subscribeProjectClones`, checks that branch out with `vcs.switchRef`, and optionally transfers `.env` files via `projects.writeFile`
 //! after scrubbing `BRUNY_API_KEY` and `abx_*` strictly in memory.
 
 use crate::app::App;
@@ -67,6 +67,11 @@ pub enum ProjectError {
     NotPaired,
     #[error("{}", process::redact(.0))]
     CloneFailed(String),
+    #[error(
+        "The project was cloned, but it is on its default branch: '{branch}' could not be checked out. Check it out on the Machine, then copy any .env files yourself.\n{}",
+        process::redact(.detail)
+    )]
+    BranchNotCheckedOut { branch: String, detail: String },
     #[error("could not read project files: {0}")]
     Io(#[from] std::io::Error),
     #[error("{}", process::redact(.0))]
@@ -295,28 +300,12 @@ async fn run_git(repo: &Path, args: &[&str]) -> Result<String, process::ProcessE
     process::run(cmd, "", GIT_TIMEOUT).await
 }
 
+/// Under its own name: a new branch made from `origin/main` may track that instead.
 async fn is_branch_pushed_to_origin(repo: &Path, branch: &str) -> bool {
     let remote_ref = format!("refs/remotes/origin/{branch}");
-    if run_git(repo, &["rev-parse", "--verify", "--quiet", &remote_ref])
+    run_git(repo, &["rev-parse", "--verify", "--quiet", &remote_ref])
         .await
         .is_ok()
-    {
-        return true;
-    }
-    if let Ok(upstream) = run_git(
-        repo,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )
-    .await
-    {
-        return upstream.trim().starts_with("origin/");
-    }
-    false
 }
 
 /// Inspects a local Git repository, returning its sanitized HTTPS remote, active branch,
@@ -387,8 +376,8 @@ pub async fn inspect_local_repo(local_path: &Path) -> Result<LocalProject, Proje
     })
 }
 
-/// Drives T3's `projectClone.start` + `subscribeProjectClones` and optionally writes scrubbed
-/// `.env` files via `projects.writeFile`.
+/// Drives T3's `projectClone.start` + `subscribeProjectClones`, checks out the project's branch and
+/// optionally writes scrubbed `.env` files via `projects.writeFile`.
 pub async fn clone_and_write_env(
     server: &upstream::Server,
     vm_name: &str,
@@ -456,6 +445,15 @@ pub async fn clone_and_write_env(
                 "T3 Code stopped reporting the clone.".into(),
             ));
         }
+    }
+
+    // The clone is on the repository's default branch. T3 makes a local branch that tracks this one.
+    let switch = json!({"cwd": cwd, "refName": format!("origin/{}", project.branch)});
+    if let Err(e) = server.call("vcs.switchRef", switch).await {
+        return Err(ProjectError::BranchNotCheckedOut {
+            branch: project.branch.clone(),
+            detail: format!("{e:#}"),
+        });
     }
 
     let mut env_files_written = Vec::new();
@@ -533,7 +531,7 @@ fn explain_clone_failure(err: anyhow::Error, vm_name: &str) -> ProjectError {
 
 impl App {
     /// Inspects `local_path`, wakes `vm_id` if Paused, opens its tunnel, clones via
-    /// `projectClone.start`, and optionally copies scrubbed `.env` files via `projects.writeFile`.
+    /// `projectClone.start`, checks out the local branch, and optionally copies scrubbed `.env` files via `projects.writeFile`.
     pub async fn add_project(
         &self,
         vm_id: &str,
