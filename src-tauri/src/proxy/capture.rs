@@ -252,8 +252,8 @@ impl ProxyMachine {
         self.turns.lock().unwrap().set_beside_prompt(working);
     }
 
-    /// Reads every recorded `t3.json` again: T3 Code's editor saves over the file whatever it was
-    /// shown. One that is not read again keeps its epoch, so asking for it reaches the machine.
+    /// Reads every recorded `t3.json` again: it is served as last seen, and says where a new chat
+    /// works.
     async fn refresh_project_configs(&self, server: &Server) {
         let read = |recorded: &mut super::cache::Recorded| {
             let cache = &recorded.cache;

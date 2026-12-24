@@ -39,17 +39,21 @@ const BACKGROUND_PROBES: &[&str] = &[
     "assets.createUrl",
     // The icons of the files a chat names: a new set of paths with every chat.
     "filesystem.getMetadata",
+    // `t3.json`, read as a chat opens and before the first message of a new one is sent, which
+    // waits for the answer.
+    "projects.readFile",
 ];
 
 /// A background probe in the shape T3 Code sends on its own; in any other a person asked.
 /// `server.searchAcpRegistry` lists the registry with an empty `query` and searches it with a
 /// typed one. `server.refreshProviders` reloads the secrets only for the Refresh button of
-/// the provider settings.
+/// the provider settings. `projects.readFile` reads any other file for a person who opened it.
 pub fn is_background_probe(tag: &str, payload: &Value) -> bool {
     BACKGROUND_PROBES.contains(&tag)
         && match tag {
             "server.searchAcpRegistry" => payload["query"] == "",
             "server.refreshProviders" => payload["reloadSecrets"] != true,
+            "projects.readFile" => payload["relativePath"] == "t3.json",
             _ => true,
         }
 }
@@ -87,9 +91,7 @@ pub fn needs_machine(tag: &str, payload: &Value) -> bool {
     is_user_action(tag, payload)
         || matches!(
             tag,
-            "orchestration.subscribeThread"
-                | "orchestration.subscribeCommandOutput"
-                | "scheduledTasks.subscribe"
+            "orchestration.subscribeThread" | "orchestration.subscribeCommandOutput"
         )
         || recorded_unary(tag, payload) && !is_side_info(tag, payload)
 }
@@ -254,13 +256,15 @@ pub fn serves_last_seen(tag: &str, payload: &Value) -> bool {
         || tag == "review.getDiffPreview" && payload["metadataOnly"] == true
 }
 
-/// Reads that T3 Code writes back or acts on: files (`t3.json` among them), automations and
-/// branches. Answered from recordings that are behind, it would undo what was done since.
-pub fn informs_edits(tag: &str) -> bool {
+/// Reads that T3 Code writes back or acts on: files, automations and branches. Answered from
+/// recordings that are behind, it would undo what was done since. Not `t3.json`: T3 Code saves a
+/// file only over the contents it was shown. The automations wait without waking the machine, as
+/// a chat that one of them wrote in asks for them too.
+pub fn informs_edits(tag: &str, payload: &Value) -> bool {
     matches!(
         tag,
         "projects.readFile" | "scheduledTasks.subscribe" | "vcs.listRefs"
-    )
+    ) && !is_background_probe(tag, payload)
 }
 
 /// Requests from a person at the keyboard: they keep the machine awake. An allow-list, so
@@ -500,8 +504,8 @@ mod tests {
                 && recorded_unary(tag, &payload);
             assert!(served, "{tag} {payload}");
         }
-        // The automations: replayed, but their settings page waits for them.
-        assert!(!is_side_info("scheduledTasks.subscribe", &json!({})));
+        // The automations: replayed, or left waiting.
+        assert!(!needs_machine("scheduledTasks.subscribe", &json!({})));
         assert!(recorded_stream("scheduledTasks.subscribe").is_some());
         // Starting a thread from a pull request is asked for, never sent on its own.
         assert!(!BACKGROUND_PROBES.contains(&"git.resolvePullRequest"));
@@ -519,21 +523,25 @@ mod tests {
     fn a_probe_in_a_shape_a_person_sends_wakes_when_unrecorded() {
         let search = "server.searchAcpRegistry";
         let refresh = "server.refreshProviders";
+        let read = "projects.readFile";
         for (tag, payload) in [
             (search, json!({"query": "", "limit": 512})),
             (refresh, json!({})),
             (refresh, json!({"modelCatalogOnly": true})),
             (refresh, json!({"refreshModels": true})),
+            (read, json!({"cwd": "/w", "relativePath": "t3.json"})),
         ] {
             assert!(is_background_probe(tag, &payload), "{tag} {payload}");
         }
-        // A typed search and the Refresh button of the provider settings: true now, else a wake.
+        // A typed search, the Refresh button of the provider settings and a file someone opened:
+        // true now, else a wake.
         for (tag, payload) in [
             (search, json!({"query": "cla"})),
             (
                 refresh,
                 json!({"refreshModels": true, "reloadSecrets": true}),
             ),
+            (read, json!({"cwd": "/w", "relativePath": "a/t3.json"})),
         ] {
             let asked = !is_background_probe(tag, &payload)
                 && recorded_unary(tag, &payload)

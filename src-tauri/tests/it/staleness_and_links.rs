@@ -91,23 +91,33 @@ fn is_stale(proxy: &Proxy) -> bool {
     proxy.store.read(record).cache_stale
 }
 
-/// Reads T3 Code acts on, and whether each is a stream.
-fn edits() -> [(&'static str, Value, bool); 3] {
+/// Reads a person acts on.
+fn edits() -> [(&'static str, Value); 2] {
+    let file = json!({"cwd": "/w", "relativePath": "a.rs"});
     [
-        (
-            "projects.readFile",
-            json!({"cwd": "/w", "relativePath": "t3.json"}),
-            false,
-        ),
-        ("vcs.listRefs", json!({"cwd": "/w", "query": "fe"}), false),
-        ("scheduledTasks.subscribe", json!({}), true),
+        ("projects.readFile", file),
+        ("vcs.listRefs", json!({"cwd": "/w", "query": "fe"})),
     ]
 }
 
-/// Paused by itself after its tunnel closed, with everything of `edits` recorded.
+/// The `t3.json` of the project in `cwd`, as T3 Code asks for it when a chat opens.
+fn t3_json(cwd: &str) -> (&'static str, Value) {
+    let payload = json!({"cwd": cwd, "relativePath": "t3.json", "allowMissing": true});
+    ("projects.readFile", payload)
+}
+
+const AUTOMATIONS: &str = "scheduledTasks.subscribe";
+
+/// `edits`, and what T3 Code acts on but also asks for by itself.
+fn acted_on() -> impl Iterator<Item = (&'static str, Value)> {
+    let by_itself = [t3_json("/w"), (AUTOMATIONS, json!({}))];
+    edits().into_iter().chain(by_itself)
+}
+
+/// Paused by itself after its tunnel closed, with everything of `acted_on` recorded.
 async fn browsed() -> (Proxy, Client) {
     let (proxy, mut client) = Proxy::live().await;
-    for (id, (tag, payload, _)) in (10..).zip(edits()) {
+    for (id, (tag, payload)) in (10..).zip(acted_on()) {
         client.request(id, tag, payload).await;
         assert_eq!(client.next().await["requestId"], id);
     }
@@ -120,7 +130,7 @@ async fn browsed() -> (Proxy, Client) {
 #[tokio::test]
 async fn fresh_recordings_answer_everything_without_waking() {
     let (proxy, mut client) = browsed().await;
-    for (id, (tag, payload, _)) in (20..).zip(edits()) {
+    for (id, (tag, payload)) in (20..).zip(acted_on()) {
         client.request(id, tag, payload).await;
         assert_eq!(client.next().await["requestId"], id, "{tag}");
     }
@@ -135,7 +145,7 @@ async fn stale_recordings_are_shown_without_waking_but_never_edited_from() {
         let marks: [fn(&mut MachineRecord); 2] = [stale, connected];
         marks.map(|mark| (edit.clone(), mark))
     });
-    let cases = cases.map(|((tag, payload, is_stream), mark)| async move {
+    let cases = cases.map(|((tag, payload), mark)| async move {
         let (proxy, mut client) = browsed().await;
         set(&proxy.store, mark);
         assert!(proxy.machine.shows_stale());
@@ -152,23 +162,28 @@ async fn stale_recordings_are_shown_without_waking_but_never_edited_from() {
         // T3 Code lists the branches as a chat opens: that waits, but wakes nothing.
         let refs = json!({"cwd": "/w", "limit": 100});
         client.request(22, "vcs.listRefs", refs).await;
+        // The automations, if one of them wrote in the chat.
+        client.request(23, AUTOMATIONS, json!({})).await;
         client.assert_silent().await;
+        // `t3.json` as last seen, or none: the first message of a new chat waits for an answer.
+        let (read, seen) = t3_json("/w");
+        client.request(24, read, seen).await;
+        assert_eq!(client.next().await["exit"]["value"], json!({"tag": read}));
+        let (read, unseen) = t3_json("/other");
+        client.request(25, read, unseen).await;
+        assert_eq!(client.next().await["exit"]["_tag"], "Failure");
         tokio::time::sleep(A_LOOK).await;
         assert_eq!(proxy.vm.wakes(), 0);
 
         let asked = proxy.vm.count(tag);
-        client.request(23, tag, payload).await;
-        if !is_stream {
-            // The list held above is answered too, in either order.
-            let mut answers = [client.next().await, client.next().await];
-            answers.sort_by_key(|answer| answer["requestId"].as_u64());
-            assert_eq!(answers[1]["exit"]["value"], json!({"tag": tag}));
-        } else {
-            assert_eq!(client.next().await["requestId"], 22);
-        }
+        client.request(26, tag, payload).await;
+        // The list held above is answered too, in either order.
+        let mut answers = [client.next().await, client.next().await];
+        answers.sort_by_key(|answer| answer["requestId"].as_u64());
+        assert_eq!(answers[1]["exit"]["value"], json!({"tag": tag}));
         client.assert_closes_to_reconnect().await;
         assert_eq!(proxy.vm.wakes(), 1, "{tag}");
-        assert!(is_stream || proxy.vm.count(tag) > asked, "{tag}");
+        assert!(proxy.vm.count(tag) > asked, "{tag}");
         until("a new Capture", || !is_stale(&proxy)).await;
         assert!(!proxy.machine.shows_stale());
     });
