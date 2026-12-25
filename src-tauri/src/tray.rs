@@ -62,6 +62,8 @@ pub fn run() {
             // keep its machine from pausing.
             tauri::RunEvent::Exit => {
                 let app = handle.state::<Arc<App>>();
+                // Takes a while, in which a closed tunnel could be opened again.
+                restore_stay_awake(&app);
                 app.connect.cancel_all();
                 app.proxies.stop_all();
                 app.transport.close_all();
@@ -99,6 +101,11 @@ fn start_app(handle: &AppHandle) -> anyhow::Result<()> {
         }
     });
     start_idle_nudges(handle, &app);
+    #[cfg(target_os = "macos")]
+    {
+        let app = app.clone();
+        crate::power::before_sleep_or_power_off(move || restore_stay_awake(&app));
+    }
     tauri::async_runtime::spawn(app.run());
     Ok(())
 }
@@ -163,7 +170,7 @@ fn build_tray(handle: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|handle, event| match event.id.as_ref() {
             "open" => show_popover(handle, None),
-            "quit" => restore_and_quit(handle),
+            "quit" => handle.exit(0),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -195,15 +202,14 @@ fn build_tray(handle: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Puts back what Stay Awake changed before the process ends.
-fn restore_and_quit(handle: &AppHandle) {
-    let handle = handle.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Some(app) = handle.try_state::<Arc<App>>() {
-            app.restore_all_work_stay_awake().await;
-        }
-        handle.exit(0);
-    });
+/// Puts back what Stay Awake changed, and returns only then: the process ends or the Mac sleeps
+/// next.
+fn restore_stay_awake(app: &Arc<App>) {
+    let app = app.clone();
+    // Not on this thread, so that what it tells the UI waits its turn on the event loop.
+    let restore =
+        tauri::async_runtime::spawn(async move { app.restore_all_work_stay_awake().await });
+    let _ = tauri::async_runtime::block_on(restore);
 }
 
 /// The clicked tray icon, and the cursor that says which screen it is on: each has its own menu

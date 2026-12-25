@@ -19,7 +19,7 @@ Canonical vocabulary for `t3bruny`. Use these exact terms in code, UI copy, spec
 - **Idle Tunnel Teardown:** Closing `t3bruny`'s local `ssh -L` tunnel process after a grace period (default `3m`) with no Active T3 Turn and no non-heartbeat live proxy mutations, so SSH keepalives do not block Bruny's Native Idle Pause.
 - **Native Idle Pause:** Bruny's server-side auto-pause (`idle_pause_minutes`, `10–60m`) available on Work/Company plans, configured via `bruny set --idle` or `PATCH /v1/vms/{id}`.
 - **Idle Nudge:** Host-side desktop notification fired on Trial (or unknown) plans when a running machine—T3-Managed or Plain VM—has low recent CPU metrics, no Active T3 Turn (verified via a short `--no-wake` probe for T3-Managed Machines), no active Worker Pool Lease, and no Stay Awake override for the configured threshold (default `15m`). Offers a manual 1-click **Pause** or **Snooze 30m** action—never pauses automatically without user action.
-- **Stay Awake:** Temporary per-machine override (`30m` / `1h` / `2h`). On Trial, suppresses Idle Nudges; on Work/Company plans, temporarily sets `idle_pause_minutes` to `never` and restores the previous value when the timer expires (or on clean app exit / next-launch crash recovery).
+- **Stay Awake:** Temporary per-machine override (`30m` / `1h` / `2h`). On Trial, suppresses Idle Nudges; on Work/Company plans, temporarily sets `idle_pause_minutes` to `never` and restores the previous value when the timer expires (or when the Mac sleeps / on app exit / next-launch crash recovery).
 
 ## Proxy, Transport & Exposure
 

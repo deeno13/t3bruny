@@ -16,8 +16,8 @@ use std::time::Duration;
 const EVERY: Duration = Duration::from_secs(30);
 /// The account's plan is asked for again after this long.
 const PLAN_CACHE: TimeDelta = TimeDelta::days(1);
-/// How long quitting waits for settings to be restored; the next launch does what is left.
-const QUIT_BUDGET: Duration = Duration::from_secs(10);
+/// How long quitting or sleep waits for settings to be restored; what is left is done after it.
+const RESTORE_BUDGET: Duration = Duration::from_secs(10);
 /// How long a refused restore is tried. Long, because the key of another account may be in use.
 const GIVE_UP_AFTER: TimeDelta = TimeDelta::days(7);
 pub const STAY_AWAKE_MINUTES: [u32; 3] = [30, 60, 120];
@@ -187,13 +187,24 @@ impl App {
         let mode = match before.as_ref().map(|e| &e.mode) {
             // The value from before the first override, not the `never` it left.
             Some(mode @ StayAwakeMode::WorkOverride { .. }) => mode.clone(),
-            _ if work => StayAwakeMode::WorkOverride {
-                previous_idle_pause_minutes: client
+            _ if work => {
+                let previous_idle_pause_minutes = client
                     .get_vm(vm_id)
                     .await
                     .context("could not read the Machine's idle setting")?
-                    .idle_pause_minutes,
-            },
+                    .idle_pause_minutes;
+                // Maybe the Stay Awake of another computer: put back as the machine's own value,
+                // it would stay for good.
+                if previous_idle_pause_minutes == Some(0) {
+                    bail!(
+                        "Native Idle Pause is already Never, maybe from Stay Awake on another \
+                         computer"
+                    );
+                }
+                StayAwakeMode::WorkOverride {
+                    previous_idle_pause_minutes,
+                }
+            }
             _ => StayAwakeMode::TrialSuppress,
         };
         let entry = StayAwakeEntry {
@@ -247,7 +258,7 @@ impl App {
                 match self.signed_in().await {
                     Ok(client) => {
                         match self
-                            .patch_idle_pause(&client, vm_id, previous_idle_pause_minutes)
+                            .restore_idle_pause(&client, vm_id, previous_idle_pause_minutes)
                             .await
                         {
                             Ok(()) => self.save_stay_awake(vm_id, None),
@@ -262,13 +273,16 @@ impl App {
         result
     }
 
-    /// Restores every Work override, on quit. Gives up after a while so quitting never hangs.
+    /// Ends every Work override, before the app quits or the Mac sleeps. Gives up after a while so
+    /// neither hangs.
     pub async fn restore_all_work_stay_awake(&self) {
+        // At once, since a change under way may take all of the time there is.
+        self.make_work_stay_awake_due();
         tokio::select! {
             biased;
             _ = self.end_work_stay_awake() => {}
-            () = self.clock.sleep(QUIT_BUDGET) => {
-                tracing::warn!("quitting before every idle setting was restored");
+            () = self.clock.sleep(RESTORE_BUDGET) => {
+                tracing::warn!("out of time before every idle setting was restored");
             }
         }
     }
@@ -311,7 +325,7 @@ impl App {
                         continue;
                     };
                     match self
-                        .patch_idle_pause(&client, &entry.vm_id, previous_idle_pause_minutes)
+                        .restore_idle_pause(&client, &entry.vm_id, previous_idle_pause_minutes)
                         .await
                     {
                         Ok(()) => true,
@@ -333,22 +347,26 @@ impl App {
         retry_after
     }
 
+    fn make_work_stay_awake_due(&self) {
+        let now = self.clock.now();
+        let saved = self.store.update(|state| {
+            for entry in state.stay_awake.values_mut() {
+                if entry.mode != StayAwakeMode::TrialSuppress {
+                    entry.until = entry.until.min(now);
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = saved {
+            tracing::warn!("could not end the Stay Awakes: {e:#}");
+        }
+    }
+
     /// Makes every Work override due, and sees to what is due.
     async fn end_work_stay_awake(&self) -> Option<Duration> {
         {
             let _changing = self.idle_policy.changing.lock().await;
-            let now = self.clock.now();
-            let saved = self.store.update(|state| {
-                for entry in state.stay_awake.values_mut() {
-                    if entry.mode != StayAwakeMode::TrialSuppress {
-                        entry.until = entry.until.min(now);
-                    }
-                }
-                Ok(())
-            });
-            if let Err(e) = saved {
-                tracing::warn!("could not end the Stay Awakes: {e:#}");
-            }
+            self.make_work_stay_awake_due();
         }
         self.expire_stay_awake().await
     }
@@ -387,6 +405,27 @@ impl App {
         });
         self.emit_idle_policy();
         tier
+    }
+
+    /// Puts back a machine's own value, unless the `never` of the Stay Awake is already gone.
+    async fn restore_idle_pause(
+        &self,
+        client: &Arc<BrunyRestClient>,
+        vm_id: &str,
+        previous: Option<u32>,
+    ) -> Result<()> {
+        let live = match client.get_vm(vm_id).await {
+            Ok(vm) => vm.idle_pause_minutes,
+            Err(e) => {
+                self.reject_key(client, &e).await;
+                return Err(e.into());
+            }
+        };
+        if live == Some(0) {
+            return self.patch_idle_pause(client, vm_id, previous).await;
+        }
+        self.update_vm(vm_id, |vm| vm.idle_pause_minutes = live);
+        Ok(())
     }
 
     async fn patch_idle_pause(

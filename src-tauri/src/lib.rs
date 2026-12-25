@@ -16,6 +16,8 @@ pub mod mcp;
 pub mod paths;
 pub mod poller;
 pub mod port_links;
+#[cfg(target_os = "macos")]
+mod power;
 pub mod process;
 pub mod projects;
 pub mod provision;

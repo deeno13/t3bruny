@@ -77,6 +77,17 @@ impl Desktop {
         self.app = open(&self.root, self.clock.clone());
     }
 
+    /// What the machine's own idle time is from now on, whoever set it.
+    fn set_live(&self, idle: Value) {
+        self.bruny.on(VM, 200, machine(idle));
+    }
+
+    /// Starts a Stay Awake and has Bruny answer with the `never` it set.
+    async fn stay_awake(&self, minutes: u32) {
+        self.app.start_stay_awake("vm-1", minutes).await.unwrap();
+        self.set_live(json!(0));
+    }
+
     fn previous(&self) -> Option<Option<u32>> {
         let state = self.app.idle_policy_state();
         match state.stay_awake.get("vm-1")?.mode {
@@ -155,7 +166,7 @@ async fn native_idle_pause_is_patched_on_a_work_plan() {
 
 #[tokio::test]
 async fn stay_awake_restores_the_raw_value_when_the_timer_expires() {
-    for previous in [None, Some(0), Some(30)] {
+    for previous in [None, Some(30)] {
         let desktop = Desktop::new(Some("work"), json!(previous)).await;
         let app = desktop.app.clone();
         app.refresh_fleet().await;
@@ -164,10 +175,9 @@ async fn stay_awake_restores_the_raw_value_when_the_timer_expires() {
             let app = app.clone();
             async move { app.run_stay_awake().await }
         });
-        app.start_stay_awake("vm-1", 30).await.unwrap();
+        desktop.stay_awake(30).await;
         assert_eq!(desktop.previous(), Some(previous));
         // A second start keeps the value from before the first.
-        desktop.bruny.on(VM, 200, machine(json!(0)));
         app.start_stay_awake("vm-1", 60).await.unwrap();
         assert_eq!(desktop.previous(), Some(previous));
         assert!(app.set_native_idle_pause("vm-1", Some(20)).await.is_err());
@@ -194,9 +204,10 @@ async fn stay_awake_restores_the_raw_value_when_the_timer_expires() {
 async fn cancel_and_quit_restore_a_work_override() {
     let desktop = Desktop::new(Some("work"), json!(null)).await;
     let app = &desktop.app;
-    app.start_stay_awake("vm-1", 120).await.unwrap();
+    desktop.stay_awake(120).await;
     app.cancel_stay_awake("vm-1").await.unwrap();
-    app.start_stay_awake("vm-1", 120).await.unwrap();
+    desktop.set_live(json!(null));
+    desktop.stay_awake(120).await;
     app.restore_all_work_stay_awake().await;
     assert!(app.idle_policy_state().stay_awake.is_empty());
     assert_eq!(
@@ -206,10 +217,84 @@ async fn cancel_and_quit_restore_a_work_override() {
 }
 
 #[tokio::test]
+async fn a_restore_cut_short_by_sleep_ends_stay_awake_and_is_finished_later() {
+    let desktop = Desktop::new(Some("work"), json!(30)).await;
+    let app = &desktop.app;
+    desktop.stay_awake(120).await;
+    // The budget is over before Bruny has answered.
+    tokio::join!(app.restore_all_work_stay_awake(), async {
+        desktop.clock.advance(Duration::from_secs(10));
+    });
+    assert_eq!(desktop.previous(), Some(Some(30)));
+    assert!(!app.is_stay_awake_active("vm-1"));
+
+    app.expire_stay_awake().await;
+    assert!(app.idle_policy_state().stay_awake.is_empty());
+    assert_eq!(
+        desktop.bruny.bodies(PATCH),
+        [0, 30].map(|m| patched(json!(m)))
+    );
+}
+
+#[tokio::test]
+async fn sleep_ends_stay_awake_even_while_another_change_is_stalled() {
+    let desktop = Desktop::new(Some("work"), json!(30)).await;
+    let app = &desktop.app;
+    desktop.stay_awake(120).await;
+    tokio::select! {
+        biased;
+        _ = app.set_native_idle_pause("vm-2", Some(20)) => panic!("it was not stalled"),
+        _ = async {
+            tokio::join!(app.restore_all_work_stay_awake(), async {
+                desktop.clock.advance(Duration::from_secs(10));
+            })
+        } => {}
+    }
+    assert!(!app.is_stay_awake_active("vm-1"));
+    app.expire_stay_awake().await;
+    assert!(app.idle_policy_state().stay_awake.is_empty());
+}
+
+#[tokio::test]
+async fn a_machine_already_at_never_gets_no_stay_awake() {
+    // Its own setting, or the Stay Awake of another computer: Bruny does not say which.
+    let desktop = Desktop::new(Some("work"), json!(0)).await;
+    let error = desktop.app.start_stay_awake("vm-1", 30).await.unwrap_err();
+    assert!(error.to_string().contains("already Never"));
+    assert!(desktop.app.idle_policy_state().stay_awake.is_empty());
+    assert_eq!(desktop.bruny.count(PATCH), 0);
+}
+
+#[tokio::test]
+async fn a_value_changed_elsewhere_is_left_alone() {
+    let desktop = Desktop::new(Some("work"), json!(30)).await;
+    let app = &desktop.app;
+    app.refresh_fleet().await;
+    for cancelled in [true, false] {
+        desktop.set_live(json!(30));
+        desktop.stay_awake(30).await;
+        desktop.set_live(json!(20));
+        if cancelled {
+            app.cancel_stay_awake("vm-1").await.unwrap();
+        } else {
+            desktop.clock.advance(30 * MINUTE);
+            app.expire_stay_awake().await;
+        }
+        let state = app.idle_policy_state();
+        assert!(state.stay_awake.is_empty());
+        assert_eq!(state.idle_pause_minutes["vm-1"], Some(20));
+    }
+    assert_eq!(
+        desktop.bruny.bodies(PATCH),
+        [0, 0].map(|m| patched(json!(m)))
+    );
+}
+
+#[tokio::test]
 async fn the_next_launch_restores_what_a_crash_left() {
     for (plan_after, expired) in [("work", false), ("work", true), ("trial", false)] {
         let mut desktop = Desktop::new(Some("work"), json!(30)).await;
-        desktop.app.start_stay_awake("vm-1", 30).await.unwrap();
+        desktop.stay_awake(30).await;
         if expired {
             desktop.clock.advance(60 * MINUTE);
         }
@@ -227,7 +312,7 @@ async fn the_next_launch_restores_what_a_crash_left() {
         assert!(desktop.app.idle_policy_state().stay_awake.is_empty());
         assert_eq!(
             desktop.bruny.bodies(PATCH),
-            [0, 30, 30].map(|m| patched(json!(m)))
+            [0, 30].map(|m| patched(json!(m)))
         );
     }
 }
@@ -253,6 +338,7 @@ async fn an_unanswered_start_is_put_back() {
     desktop.bruny.then(VM, 502, json!({}));
     assert!(desktop.app.start_stay_awake("vm-1", 30).await.is_err());
     assert!(!desktop.app.is_stay_awake_active("vm-1"));
+    desktop.set_live(json!(0));
     desktop.app.expire_stay_awake().await;
     assert_eq!(
         desktop.bruny.bodies(PATCH),
@@ -264,7 +350,7 @@ async fn an_unanswered_start_is_put_back() {
 async fn a_machine_that_is_gone_is_given_up_on_after_a_week() {
     let desktop = Desktop::new(Some("work"), json!(30)).await;
     let app = &desktop.app;
-    app.start_stay_awake("vm-1", 30).await.unwrap();
+    desktop.stay_awake(30).await;
     desktop.bruny.on(VM, 404, json!({}));
     desktop.clock.advance(30 * MINUTE);
     app.expire_stay_awake().await;
