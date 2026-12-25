@@ -1124,6 +1124,15 @@ dialog::backdrop {
   overflow-wrap: anywhere;
 }
 
+.sync-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.sync-actions .primary {
+  flex: 1;
+}
+
 .sync-form label.projects-checkbox {
   display: flex;
   align-items: center;

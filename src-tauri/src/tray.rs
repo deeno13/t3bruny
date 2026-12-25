@@ -67,6 +67,7 @@ pub fn run() {
                 app.connect.cancel_all();
                 app.proxies.stop_all();
                 app.transport.close_all();
+                app.close_pulls();
             }
             _ => {}
         });

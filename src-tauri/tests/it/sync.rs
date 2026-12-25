@@ -1,15 +1,19 @@
-use crate::support::{KEY, MockBruny, fake_cli, vm};
+use crate::support::{KEY, MockBruny, fake_cli, until, vm};
 use serde_json::json;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use t3bruny_lib::app::App;
+use std::time::Duration;
+use t3bruny_lib::app::{App, AuthState};
 use t3bruny_lib::bruny::{AuthEnv, BrunyCli};
 use t3bruny_lib::clock::SystemClock;
 use t3bruny_lib::contracts::NoPoolLeaseGuard;
 use t3bruny_lib::paths::AppPaths;
-use t3bruny_lib::sync::{SyncError, pull_with_cli, push_staged, scrub_env_content, stage_and_scan};
+use t3bruny_lib::sync::{
+    PullState, SyncError, pull_with_cli, push_staged, scrub_env_content, stage_and_scan,
+};
+use tokio::task::JoinHandle;
 
 fn write(root: &Path, rel: &str, content: impl AsRef<[u8]>) -> PathBuf {
     let path = root.join(rel);
@@ -287,26 +291,33 @@ async fn pull_with_cli_always_passes_no_wake() {
     let log = cli_dir.path().join("argv.log");
     let cli = fake_sync_cli(cli_dir.path(), &log, None);
 
-    let result = pull_with_cli(&cli, "calm-otter", "work/app/dist", dest_dir.path())
-        .await
-        .unwrap();
-    assert_eq!(result.vm_name, "calm-otter");
-    assert_eq!(result.remote_path, "work/app/dist");
+    pull_with_cli(
+        &cli,
+        "calm-otter",
+        "work/app/dist",
+        dest_dir.path(),
+        Arc::default(),
+    )
+    .await
+    .unwrap();
 
     let argv: Vec<String> = fs::read_to_string(&log)
         .unwrap()
         .lines()
         .map(ToOwned::to_owned)
         .collect();
-    assert_eq!(
-        argv,
-        vec![
-            "pull",
-            "--no-wake",
-            "calm-otter",
-            "work/app/dist",
-            &dest_dir.path().to_string_lossy(),
-        ]
+    assert_eq!(argv[..4], ["pull", "--no-wake", "--exclude", ".git"]);
+    let [vm, remote, to] = &argv[argv.len() - 3..] else {
+        unreachable!()
+    };
+    assert_eq!([vm, remote], ["calm-otter", "work/app/dist"]);
+    assert!(
+        !Path::new(to).starts_with(dest_dir.path()),
+        "bruny pull must not write into the local folder itself"
+    );
+    assert!(
+        !Path::new(to).exists(),
+        "the staging folder must be removed"
     );
 }
 
@@ -410,4 +421,367 @@ fn scrub_env_leaves_source_file_untouched() {
     assert_eq!(removed, 1);
     assert_eq!(scrubbed, "PORT=3000\nNODE_ENV=test\n");
     assert_eq!(fs::read_to_string(&env_file).unwrap(), original);
+}
+
+/// An app whose Machine answers a pull by running `script` in the folder it pulls to.
+async fn pulling_app(dir: &Path, script: &str) -> Arc<App> {
+    let mock = MockBruny::start().await;
+    mock.on("/v1/vms/vm-1", 200, vm("vm-1", "calm-otter", "running"));
+    mock.on("/v1/vms/vm-2", 200, vm("vm-2", "worker-01", "running"));
+    let cli = fake_cli(
+        &dir.join("cli"),
+        &format!(r#"for to in "$@"; do :; done; cd "$to"; {script}"#),
+    );
+    recording_app(dir, &mock, &cli)
+}
+
+/// The id to answer with, after checking which files a pull asks about.
+fn asked(outcome: PullState, count: usize, names: &[&str]) -> String {
+    match outcome {
+        PullState::NeedsConfirmation {
+            pull_id,
+            replaced_count,
+            replaced,
+        } => {
+            assert_eq!(replaced_count, count);
+            assert_eq!(replaced, names);
+            pull_id
+        }
+        other => panic!("expected a question, got {other:?}"),
+    }
+}
+
+fn pulled(outcome: PullState) -> usize {
+    match outcome {
+        PullState::Pulled(result) => result.file_count,
+        other => panic!("expected a finished pull, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn pull_brings_only_safe_files_and_asks_before_replacing_any() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let app = pulling_app(
+        app_dir.path(),
+        r#"mkdir -p .git/hooks sub/.GIT node_modules/pkg dist
+echo theirs > .git/hooks/post-checkout
+echo theirs > sub/.GIT/config
+echo theirs > node_modules/pkg/index.js
+echo theirs > .env
+echo theirs > sub/.ENV
+ln -s /etc/hosts link
+echo theirs > README.md
+printf same > same.txt
+echo new > dist/run.sh
+chmod 755 dist/run.sh
+touch -t 202001020304 dist/run.sh"#,
+    )
+    .await;
+    write(local.path(), ".env", "mine");
+    write(local.path(), "README.md", "mine");
+    write(local.path(), "same.txt", "same");
+    write(local.path(), "only-here.txt", "mine");
+    let before = [".env", "README.md", "only-here.txt", "same.txt"];
+
+    let outcome = app
+        .pull_folder("vm-1", "work/app/", local.path(), false)
+        .await
+        .unwrap();
+    let id = asked(outcome, 1, &["README.md"]);
+    assert_eq!(collect_files(local.path()), before);
+    let read = |path: &str| fs::read_to_string(local.path().join(path)).unwrap();
+    assert_eq!(read("README.md"), "mine");
+
+    assert!(app.confirm_pull("vm-1", "another").await.is_err());
+    match app.confirm_pull("vm-1", &id).await.unwrap() {
+        PullState::Pulled(result) => {
+            assert_eq!((result.file_count, result.skipped_symlinks), (2, 1));
+            // `.git`, `node_modules`, `.env`, `sub/.GIT` and `sub/.ENV`.
+            assert_eq!(result.excluded_count, 5);
+        }
+        other => panic!("expected a finished pull, got {other:?}"),
+    }
+    assert_eq!(
+        collect_files(local.path()),
+        [
+            ".env",
+            "README.md",
+            "dist/run.sh",
+            "only-here.txt",
+            "same.txt"
+        ]
+    );
+    assert_eq!(
+        (read(".env"), read("README.md")),
+        ("mine".into(), "theirs\n".into())
+    );
+    assert!(fs::symlink_metadata(local.path().join("link")).is_err());
+
+    let script = fs::metadata(local.path().join("dist/run.sh")).unwrap();
+    assert_eq!(script.permissions().mode() & 0o777, 0o755);
+    let age = script.modified().unwrap().elapsed().unwrap();
+    assert!(age.as_secs() > 5 * 365 * 24 * 3600, "lost its mtime");
+
+    assert!(
+        app.confirm_pull("vm-1", &id).await.is_err(),
+        "a yes counts once"
+    );
+}
+
+#[tokio::test]
+async fn pull_of_a_new_file_asks_nothing() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let local = parent.path().join("not/there/yet");
+    let app = pulling_app(app_dir.path(), "echo new > app.log").await;
+    let pull = || app.pull_folder("vm-1", "work/app/app.log", &local, false);
+
+    assert_eq!(pulled(pull().await.unwrap()), 1);
+    assert_eq!(collect_files(&local), ["app.log"]);
+    // The same again changes nothing, so there is nothing to ask either.
+    assert_eq!(pulled(pull().await.unwrap()), 0);
+}
+
+#[tokio::test]
+async fn pull_never_writes_through_a_local_symlink() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let app = pulling_app(
+        app_dir.path(),
+        "echo new > a.txt; mkdir dist; echo theirs > dist/app.js",
+    )
+    .await;
+    let link = local.path().join("dist");
+    symlink(outside.path(), &link).unwrap();
+    let pull = || app.pull_folder("vm-1", "work/app/", local.path(), false);
+
+    let error = pull().await.unwrap_err().to_string();
+    assert!(error.contains("\"dist\""), "{error}");
+
+    fs::remove_file(&link).unwrap();
+    fs::create_dir(&link).unwrap();
+    let target = write(outside.path(), "target.js", "mine");
+    symlink(&target, link.join("app.js")).unwrap();
+    let error = pull().await.unwrap_err().to_string();
+    assert!(error.contains("\"dist/app.js\""), "{error}");
+
+    assert_eq!(fs::read_to_string(target).unwrap(), "mine");
+    assert_eq!(collect_files(outside.path()), ["target.js"]);
+    assert!(collect_files(local.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_yes_covers_only_the_files_it_was_asked_about() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let app = pulling_app(app_dir.path(), "echo theirs > a.txt; echo theirs > b.txt").await;
+    let read = |path: &str| fs::read_to_string(local.path().join(path)).unwrap();
+    let pull = || app.pull_folder("vm-1", "work/app/", local.path(), false);
+
+    write(local.path(), "a.txt", "mine");
+    let id = asked(pull().await.unwrap(), 1, &["a.txt"]);
+    write(local.path(), "b.txt", "made meanwhile");
+    let id = asked(
+        app.confirm_pull("vm-1", &id).await.unwrap(),
+        2,
+        &["a.txt", "b.txt"],
+    );
+    write(local.path(), "a.txt", "edited meanwhile");
+    let id = asked(
+        app.confirm_pull("vm-1", &id).await.unwrap(),
+        2,
+        &["a.txt", "b.txt"],
+    );
+    assert_eq!(read("a.txt"), "edited meanwhile");
+    assert_eq!(read("b.txt"), "made meanwhile");
+
+    app.cancel_pull("vm-1");
+    assert!(app.confirm_pull("vm-1", &id).await.is_err());
+    assert_eq!(read("a.txt"), "edited meanwhile");
+}
+
+#[tokio::test]
+async fn each_machine_keeps_its_latest_pull() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let app = pulling_app(app_dir.path(), "echo theirs > a.txt").await;
+    write(first.path(), "a.txt", "mine");
+    write(second.path(), "a.txt", "mine");
+
+    let pull = |vm_id, local| app.pull_folder(vm_id, "work/app/", local, false);
+    let id = asked(pull("vm-1", first.path()).await.unwrap(), 1, &["a.txt"]);
+    let other = asked(pull("vm-2", second.path()).await.unwrap(), 1, &["a.txt"]);
+    assert_eq!(asked(app.pulls()["vm-1"].clone(), 1, &["a.txt"]), id);
+
+    assert!(app.confirm_pull("vm-2", &id).await.is_err());
+    assert_eq!(pulled(app.confirm_pull("vm-1", &id).await.unwrap()), 1);
+    assert_eq!(pulled(app.pulls()["vm-1"].clone()), 1);
+    assert_eq!(asked(app.pulls()["vm-2"].clone(), 1, &["a.txt"]), other);
+    app.cancel_pull("vm-2");
+    assert!(!app.pulls().contains_key("vm-2"));
+
+    let error = app
+        .pull_folder("vm-2", "work/app/.ENV", second.path(), false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("default excludes"), "{error}");
+    assert_eq!(app.pulls()["vm-2"], PullState::Failed { error });
+}
+
+#[tokio::test]
+async fn a_failed_write_names_the_file_and_what_was_already_replaced() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let app = pulling_app(
+        app_dir.path(),
+        "mkdir z; echo theirs > a.txt; echo new > b.txt; echo theirs > z/c.txt",
+    )
+    .await;
+    write(local.path(), "a.txt", "mine");
+    write(local.path(), "z/c.txt", "mine");
+    let locked = local.path().join("z");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let outcome = app
+        .pull_folder("vm-1", "work/app/", local.path(), false)
+        .await
+        .unwrap();
+    let id = asked(outcome, 2, &["a.txt", "z/c.txt"]);
+    let error = app.confirm_pull("vm-1", &id).await.unwrap_err().to_string();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(error.contains("could not write \"z/c.txt\""), "{error}");
+    assert!(
+        error.contains("2 files were written, 1 of them over"),
+        "{error}"
+    );
+}
+
+/// An app that pulls from vm-1 without end, once something has arrived. Also the folder it
+/// arrives in and the id of the `bruny` process.
+async fn endless_pull(dir: &Path, local: &Path) -> (Arc<App>, JoinHandle<()>, PathBuf, String) {
+    let log = dir.join("started");
+    let script = format!(
+        "mkdir sub; echo theirs > sub/a.txt; (pwd; echo $$) > '{0}.part'; mv '{0}.part' '{0}'; exec sleep 60",
+        log.display()
+    );
+    let app = pulling_app(dir, &script).await;
+    let (pulling, local) = (app.clone(), local.to_owned());
+    let pull = tokio::spawn(async move {
+        let result = pulling.pull_folder("vm-1", "/", &local, false).await;
+        assert!(matches!(result, Err(SyncError::Cancelled)), "{result:?}");
+    });
+    until("the pull to start", || log.exists()).await;
+    let started = fs::read_to_string(log).unwrap();
+    let (folder, pid) = started.trim().split_once('\n').unwrap();
+    (app, pull, folder.into(), pid.to_owned())
+}
+
+fn is_running(pid: &str) -> bool {
+    let mut kill = std::process::Command::new("kill");
+    kill.args(["-0", pid]).output().unwrap().status.success()
+}
+
+#[tokio::test]
+async fn cancelling_stops_a_running_pull_and_leaves_nothing() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let (app, pull, folder, pid) = endless_pull(app_dir.path(), local.path()).await;
+    assert!(folder.exists());
+    assert_eq!(app.pulls()["vm-1"], PullState::Running);
+
+    app.cancel_pull("vm-1");
+    assert!(app.pulls().is_empty());
+    let stopped = tokio::time::timeout(Duration::from_secs(5), pull).await;
+    stopped.expect("the pull should stop at once").unwrap();
+    assert!(!folder.exists());
+    until("bruny to end", || !is_running(&pid)).await;
+    assert!(app.pulls().is_empty());
+    assert!(collect_files(local.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_ends_running_and_waiting_pulls() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let (app, _pull, folder, pid) = endless_pull(app_dir.path(), local.path()).await;
+    app.close_pulls();
+    assert!(!folder.exists());
+    until("bruny to end", || !is_running(&pid)).await;
+
+    let app_dir = tempfile::tempdir().unwrap();
+    let log = app_dir.path().join("folder");
+    let script = format!("echo theirs > a.txt; pwd > '{}'", log.display());
+    let app = pulling_app(app_dir.path(), &script).await;
+    write(local.path(), "a.txt", "mine");
+    let outcome = app.pull_folder("vm-1", "work/app/", local.path(), false);
+    asked(outcome.await.unwrap(), 1, &["a.txt"]);
+    let folder = PathBuf::from(fs::read_to_string(log).unwrap().trim());
+    assert!(folder.exists());
+    app.close_pulls();
+    assert!(!folder.exists());
+}
+
+#[tokio::test]
+async fn deleting_the_machine_or_changing_account_forgets_its_pull() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let mock = MockBruny::start().await;
+    mock.on("/v1/vms/vm-1", 200, vm("vm-1", "calm-otter", "running"));
+    mock.on("/v1/vms/vm-2", 200, vm("vm-2", "worker-01", "running"));
+    let cli = fake_cli(
+        &app_dir.path().join("cli"),
+        r#"for to in "$@"; do :; done; cd "$to" && echo theirs > a.txt"#,
+    );
+    let app = recording_app(app_dir.path(), &mock, &cli);
+    write(local.path(), "a.txt", "mine");
+    for id in ["vm-1", "vm-2"] {
+        let outcome = app.pull_folder(id, "work/app/", local.path(), false).await;
+        asked(outcome.unwrap(), 1, &["a.txt"]);
+    }
+
+    app.delete_machine("vm-1", true).await.unwrap();
+    assert_eq!(app.pulls().into_keys().collect::<Vec<_>>(), ["vm-2"]);
+
+    mock.on("/v1/vms", 401, json!({}));
+    app.refresh_fleet().await;
+    assert_eq!(app.setup().await.auth, AuthState::Rejected);
+    let other = json!({ "url": mock.url, "api_key": "abx_other" });
+    fs::write(app.paths.bruny_cli_config(), other.to_string()).unwrap();
+    app.recheck_setup().await;
+    assert!(app.pulls().is_empty());
+}
+
+#[tokio::test]
+async fn the_bruny_config_is_left_out_of_a_root_named_bruny_both_ways() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let app = pulling_app(
+        app_dir.path(),
+        "echo theirs > config.json; echo x > notes.txt",
+    )
+    .await;
+    for remote in ["work/bruny/", "~/.config/bruny/"] {
+        let outcome = app.pull_folder("vm-1", remote, local.path(), false).await;
+        outcome.unwrap();
+        assert_eq!(collect_files(local.path()), ["notes.txt"]);
+    }
+
+    let root = local.path().join("bruny");
+    let config = write(&root, "config.json", "{}");
+    write(&root, "notes.txt", "x");
+    let staged = stage_and_scan(&root, Some("work/x"), &[]).unwrap();
+    assert_eq!(collect_files(staged.dir.path()), ["notes.txt"]);
+    let staged = stage_and_scan(&config, Some("work/x"), &[]).unwrap();
+    assert_eq!((staged.file_count, staged.excluded_count), (0, 1));
+
+    // Chosen on purpose, as before.
+    let modules = local.path().join("node_modules");
+    let script = write(&modules, "pkg/index.js", "x");
+    let staged = stage_and_scan(&modules, None, &[]).unwrap();
+    assert_eq!(staged.file_count, 1);
+    let staged = stage_and_scan(&script, None, &[]).unwrap();
+    assert_eq!(staged.file_count, 1);
 }

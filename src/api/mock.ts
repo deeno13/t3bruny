@@ -6,6 +6,7 @@ import type {
   Machine,
   McpStatus,
   PortLink,
+  PullState,
   Settings,
   Snapshot,
   StayAwake,
@@ -154,6 +155,7 @@ const TOPICS: Topics = {
     stayAwake: {},
   },
   idleNudge: [],
+  pulls: {},
 };
 
 const mcpStatus = (port: number): McpStatus => ({
@@ -191,6 +193,11 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
   const setIdlePolicy = (to: Partial<Topics["idlePolicy"]>) => send("idlePolicy", { ...topics.idlePolicy, ...to });
   const pause = (id: string) => change(id, { powerState: "paused", status: "stopped" });
   const answerNudge = (id: string) => send("idleNudge", topics.idleNudge.filter((n) => n.vmId !== id));
+  let pulled: PullState | null = null;
+  const setPull = (vmId: string, pull: PullState | null) => {
+    const { [vmId]: _, ...others } = topics.pulls;
+    send("pulls", pull ? { ...others, [vmId]: pull } : others);
+  };
   const connectByVm = new Map<string, ConnectStatus>();
   const getConnect = (vmId: string): ConnectStatus => {
     const existing = connectByVm.get(vmId);
@@ -411,12 +418,26 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
       skippedSymlinks: 0,
       output: "",
     }),
-    pullFolder: async (vmId, remotePath, localPath) => ({
-      vmName: named(vmId),
-      remotePath,
-      localPath,
-      output: "",
-    }),
+    pullFolder: async (vmId, remotePath, localPath) => {
+      pulled = {
+        kind: "pulled",
+        vmName: named(vmId),
+        remotePath,
+        localPath,
+        fileCount: 9,
+        excludedCount: 2,
+        skippedSymlinks: 1,
+        output: "",
+      };
+      setPull(vmId, {
+        kind: "needsConfirmation",
+        pullId: "pull-1",
+        replacedCount: 7,
+        replaced: ["README.md", "package.json", "src/app.ts", "src/index.css", "src/main.ts"],
+      });
+    },
+    confirmPull: async (vmId) => setPull(vmId, pulled),
+    cancelPull: async (vmId) => setPull(vmId, null),
     detectLaunchers: async () => ({
       terminals: ["ghostty", "iTerm2", "terminalApp"],
       resolvedTerminal:

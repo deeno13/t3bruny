@@ -21,6 +21,7 @@ use crate::process;
 use crate::provision::Provisioning;
 use crate::proxy::{ProxyContext, ProxyManager};
 use crate::store::{MachineRecord, Settings, Store};
+use crate::sync::Pulls;
 use crate::telemetry::{self, ActivityItem, MetricsSnapshot, Telemetry};
 use crate::transport::{BrunyAccess, PrivateSshTunnel, SshIdentity};
 use anyhow::{Context, Result};
@@ -107,6 +108,7 @@ pub struct App {
     /// Held while looking for the CLI and credentials, so that happens once at a time.
     connection: tokio::sync::Mutex<Connection>,
     fleet: Mutex<Fleet>,
+    pub(crate) pulls: Pulls,
     /// Held during a refresh, so an older answer never replaces a newer one.
     pub(crate) refreshing: tokio::sync::Mutex<()>,
     popover_open: watch::Sender<bool>,
@@ -152,6 +154,7 @@ impl App {
                 env,
                 connection: Default::default(),
                 fleet: Default::default(),
+                pulls: Pulls::default(),
                 refreshing: Default::default(),
                 popover_open: watch::Sender::new(false),
                 emit,
@@ -252,6 +255,7 @@ impl App {
             self.telemetry.clear();
             self.idle_policy.clear();
             self.forget_idle_nudges();
+            self.forget_pulls(|_, _| true);
         }
         if connection.view() != before {
             self.emit("setup", &connection.view());

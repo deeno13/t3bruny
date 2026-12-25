@@ -1,21 +1,31 @@
 //! Quick Folder Sync (`bruny push` / `bruny pull`) with staging-first default excludes and a
-//! global `abx_` secret blocker (ADR-0002, ADR-0006).
+//! global `abx_` secret blocker (ADR-0002, ADR-0006). A pull is staged too, and asks before it
+//! replaces local files.
 
 use crate::app::App;
 use crate::bruny::{BrunyCli, PowerState};
-use crate::process;
+use crate::process::{self, ProcessError};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Serialize;
-use std::ffi::OsString;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-use tempfile::TempDir;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use tempfile::{NamedTempFile, TempDir};
 use thiserror::Error;
+use tokio::process::Command;
+use tokio::sync::oneshot;
 
-/// Timeout for a single `bruny push` or `bruny pull` invocation.
+/// Timeout for a single `bruny push` invocation.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long a `bruny pull` may go on with nothing arriving. It has no limit in total, since it
+/// always downloads everything.
+const PULL_QUIET_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Literal Bruny API key prefix blocked from every outgoing staged file.
 const SECRET_PREFIX: &[u8] = b"abx_";
@@ -23,7 +33,10 @@ const SECRET_PREFIX: &[u8] = b"abx_";
 /// Streaming buffer size used when scanning staged files for `b"abx_"`.
 const SCAN_CHUNK_SIZE: usize = 64 * 1024;
 
-/// ADR-0002 unified default exclude list applied in every push/sync flow.
+/// How many of the files a pull would replace are named when asking.
+const NAMED_FILES: usize = 5;
+
+/// ADR-0002 unified default exclude list applied in every push, pull and sync flow.
 pub const DEFAULT_EXCLUDES: &[&str] = &[
     ".git",
     "node_modules",
@@ -46,7 +59,18 @@ pub enum SyncError {
     #[error("invalid exclude pattern \"{pattern}\": {message}")]
     InvalidPattern { pattern: String, message: String },
     #[error("could not stage files for sync: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
+    #[error(
+        "could not write \"{path}\": {source}. Before that, {written} files were written, {replaced} of them over local files."
+    )]
+    Write {
+        path: String,
+        written: usize,
+        replaced: usize,
+        source: io::Error,
+    },
+    #[error("the pull was cancelled")]
+    Cancelled,
     #[error("{}", process::redact(.0))]
     Cli(String),
     #[error("{}", process::redact(.0))]
@@ -81,33 +105,157 @@ pub struct PullResult {
     pub vm_name: String,
     pub remote_path: String,
     pub local_path: String,
+    pub file_count: usize,
+    /// Without those that `bruny pull` itself left out, which it does not tell.
+    pub excluded_count: usize,
+    pub skipped_symlinks: usize,
     pub output: String,
+}
+
+/// How the latest pull from a Machine goes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PullState {
+    Running,
+    /// Too short to be worth cancelling, which would leave some files written and others not.
+    Writing,
+    Pulled(PullResult),
+    /// Local files would be replaced: ask the user, then answer with `confirm_pull`.
+    NeedsConfirmation {
+        pull_id: String,
+        replaced_count: usize,
+        /// The first few of them.
+        replaced: Vec<String>,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+/// The latest pull from each Machine, by VM id. It outlives the page that started it.
+#[derive(Default)]
+pub(crate) struct Pulls {
+    latest: Mutex<BTreeMap<String, Pull>>,
+    /// Held while local files are checked and written.
+    writing: tokio::sync::Mutex<()>,
+    /// Shared by every `PullFolder`, to know when the last one is gone.
+    folders: Arc<()>,
+}
+
+struct Pull {
+    state: PullState,
+    /// What waits for an answer.
+    staged: Option<StagedPull>,
+    /// Dropped with the rest once the pull is forgotten, which stops it.
+    _going: oneshot::Sender<()>,
+}
+
+/// The temporary folder of a pull, deleted when dropped.
+struct PullFolder {
+    dir: TempDir,
+    _counted: Arc<()>,
+}
+
+impl PullFolder {
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for PullFolder {
+    fn drop(&mut self) {
+        // A `bruny` that was only just killed may still add a file.
+        for _ in 0..20 {
+            match fs::remove_dir_all(self.path()) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+/// What `bruny pull` brought, in a temporary folder until it is copied into `local_path`.
+/// Dropping this value deletes the temporary folder.
+pub struct StagedPull {
+    dir: PullFolder,
+    vm_name: String,
+    remote_path: String,
+    local_path: PathBuf,
+    output: String,
+    /// What the user was last asked about; empty before that.
+    plan: PullPlan,
+    written: usize,
+    replaced: usize,
+}
+
+#[derive(Default, PartialEq)]
+struct PullPlan {
+    folders: Vec<PathBuf>,
+    files: Vec<PulledFile>,
+    excluded_count: usize,
+    skipped_symlinks: usize,
+}
+
+#[derive(PartialEq)]
+struct PulledFile {
+    path: PathBuf,
+    /// The hash of the local file it replaces, if there is one.
+    replaces: Option<[u8; 32]>,
 }
 
 /// Matches ADR-0002's default exclude set plus optional caller-supplied globs.
 #[derive(Clone, Debug)]
 pub struct ExcludeMatcher {
-    set: GlobSet,
+    /// Matched against `fold_name`.
+    defaults: GlobSet,
+    extra: GlobSet,
+    /// The name of the sync root, for the defaults that name a folder too.
+    root: PathBuf,
 }
 
 impl ExcludeMatcher {
     pub fn new(extra_excludes: &[String]) -> Result<Self, SyncError> {
-        let mut builder = GlobSetBuilder::new();
+        let mut defaults = GlobSetBuilder::new();
         for pattern in DEFAULT_EXCLUDES {
-            add_pattern(&mut builder, pattern)?;
+            add_pattern(&mut defaults, &fold_name(pattern))?;
         }
+        let mut extra = GlobSetBuilder::new();
         for raw in extra_excludes {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            add_pattern(&mut builder, trimmed)?;
+            add_pattern(&mut extra, trimmed)?;
         }
-        let set = builder.build().map_err(|e| SyncError::InvalidPattern {
-            pattern: "<combined>".into(),
-            message: e.to_string(),
-        })?;
-        Ok(Self { set })
+        let build = |builder: GlobSetBuilder| {
+            builder.build().map_err(|e| SyncError::InvalidPattern {
+                pattern: "<combined>".into(),
+                message: e.to_string(),
+            })
+        };
+        Ok(Self {
+            defaults: build(defaults)?,
+            extra: build(extra)?,
+            root: PathBuf::new(),
+        })
+    }
+
+    /// Counts the sync root's own name for the default excludes, so `config.json` is left out of a
+    /// root named `bruny`. A root that is itself excluded, such as `node_modules`, was chosen on
+    /// purpose and does not count.
+    fn inside(mut self, root: Option<&OsStr>) -> Self {
+        if let Some(root) = root.map(Path::new)
+            && !self.is_excluded(root)
+        {
+            self.root = root.to_owned();
+        }
+        self
     }
 
     /// Returns true if `rel_path` (relative to the sync root) should be excluded.
@@ -116,8 +264,17 @@ impl ExcludeMatcher {
         if normalized.is_empty() {
             return false;
         }
-        self.set.is_match(&normalized)
+        let in_root = normalize_rel_path(&self.root.join(rel_path));
+        self.defaults.is_match(fold_name(&in_root)) || self.extra.is_match(&normalized)
     }
+}
+
+/// The same text for every name a Mac takes for the same file. APFS ignores case, also in
+/// `node_moduleſ`. HFS+ ignores the invisible characters that git's `core.protectHFS` lists.
+fn fold_name(name: &str) -> String {
+    let visible = |c: &char| !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
+    let name: String = name.chars().filter(visible).collect();
+    name.to_uppercase().to_lowercase()
 }
 
 fn add_pattern(builder: &mut GlobSetBuilder, raw: &str) -> Result<(), SyncError> {
@@ -223,7 +380,7 @@ pub fn stage_and_scan(
         return Err(SyncError::InvalidInput("Local path is required".into()));
     }
     let meta = fs::symlink_metadata(local_path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
+        if e.kind() == io::ErrorKind::NotFound {
             SyncError::InvalidInput(format!(
                 "Local path does not exist: {}",
                 local_path.display()
@@ -238,7 +395,14 @@ pub fn stage_and_scan(
         ));
     }
 
-    let matcher = ExcludeMatcher::new(extra_excludes)?;
+    // Resolved, since `.` has no name.
+    let resolved = fs::canonicalize(local_path)?;
+    let root = if meta.is_dir() {
+        Some(&*resolved)
+    } else {
+        resolved.parent()
+    };
+    let matcher = ExcludeMatcher::new(extra_excludes)?.inside(root.and_then(Path::file_name));
     let dir = TempDir::new()?;
     let remote = normalize_remote_path(remote_path)?;
 
@@ -360,7 +524,7 @@ fn scan_dir_inner(dir: &Path, rel_dir: &Path) -> Result<(), SyncError> {
     Ok(())
 }
 
-fn file_contains_secret_prefix(path: &Path) -> std::io::Result<bool> {
+fn file_contains_secret_prefix(path: &Path) -> io::Result<bool> {
     let mut file = File::open(path)?;
     let mut buf = vec![0u8; SCAN_CHUNK_SIZE];
     let overlap = SECRET_PREFIX.len() - 1;
@@ -482,16 +646,29 @@ pub async fn push_staged(
     })
 }
 
-/// Pulls remote files/artifacts into `local_path` via `bruny pull --no-wake`.
+/// Checks the remote path of a pull.
+fn pull_source(remote_path: &str) -> Result<String, SyncError> {
+    let remote = normalize_remote_path(Some(remote_path))?
+        .ok_or_else(|| SyncError::InvalidInput("Remote path is required".into()))?;
+    if ExcludeMatcher::new(&[])?.is_excluded(Path::new(&remote)) {
+        return Err(SyncError::InvalidInput(format!(
+            "\"{remote}\" can't be pulled: it matches the default excludes."
+        )));
+    }
+    Ok(remote)
+}
+
+/// Pulls remote files/artifacts into a temporary folder via `bruny pull --no-wake`. Nothing is
+/// written to `local_path` yet.
 pub async fn pull_with_cli(
     cli: &BrunyCli,
     vm_name: &str,
     remote_path: &str,
     local_path: &Path,
-) -> Result<PullResult, SyncError> {
+    folders: Arc<()>,
+) -> Result<StagedPull, SyncError> {
     let vm = validate_vm_name(vm_name)?.to_owned();
-    let remote = normalize_remote_path(Some(remote_path))?
-        .ok_or_else(|| SyncError::InvalidInput("Remote path is required".into()))?;
+    let remote = pull_source(remote_path)?;
     if local_path.as_os_str().is_empty() {
         return Err(SyncError::InvalidInput("Local path is required".into()));
     }
@@ -501,18 +678,236 @@ pub async fn pull_with_cli(
         ));
     }
 
-    let args: Vec<OsString> = vec![vm.clone().into(), remote.clone().into(), local_path.into()];
+    let dir = PullFolder {
+        dir: TempDir::new()?,
+        _counted: folders,
+    };
+    // Only saves transferring them: `plan_pull` is what keeps them out. Bruny documents plain names
+    // and `*.log`, so a pattern with a folder in it is left to `plan_pull`.
+    let mut args: Vec<OsString> = Vec::new();
+    for pattern in DEFAULT_EXCLUDES.iter().filter(|p| !p.contains('/')) {
+        args.extend(["--exclude".into(), pattern.into()]);
+    }
+    args.extend([vm.clone().into(), remote.clone().into(), dir.path().into()]);
     let cmd = cli.background_command("pull", args);
-    let stdout = process::run(cmd, "", SYNC_TIMEOUT)
-        .await
-        .map_err(|e| SyncError::Cli(e.to_string()))?;
+    let stdout = run_while_arriving(cmd, dir.path(), PULL_QUIET_TIMEOUT).await?;
 
-    Ok(PullResult {
+    Ok(StagedPull {
+        dir,
         vm_name: vm,
         remote_path: remote,
-        local_path: local_path.to_string_lossy().into_owned(),
+        local_path: local_path.to_owned(),
         output: process::redact(stdout.trim()),
+        plan: PullPlan::default(),
+        written: 0,
+        replaced: 0,
     })
+}
+
+/// Runs `cmd` for as long as something in `dir` changes at least once in `quiet`.
+async fn run_while_arriving(
+    cmd: Command,
+    dir: &Path,
+    quiet: Duration,
+) -> Result<String, SyncError> {
+    let run = process::run(cmd, "", Duration::MAX);
+    tokio::pin!(run);
+    let mut seen = None;
+    let mut since = Instant::now();
+    loop {
+        tokio::select! {
+            output = &mut run => return output.map_err(|e: ProcessError| SyncError::Cli(e.to_string())),
+            () = tokio::time::sleep(quiet / 10) => {}
+        }
+        let dir = dir.to_owned();
+        let now = tokio::task::spawn_blocking(move || arrived(&dir))
+            .await
+            .ok();
+        if now != seen {
+            seen = now;
+            since = Instant::now();
+        } else if since.elapsed() >= quiet {
+            return Err(SyncError::Cli(format!(
+                "The pull was stopped because nothing arrived for {}s",
+                quiet.as_secs()
+            )));
+        }
+    }
+}
+
+/// The number of entries under `dir`, their size, and when one last changed.
+fn arrived(dir: &Path) -> (u64, u64, Option<SystemTime>) {
+    let mut total = (0, 0, None);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        let inside = if meta.is_dir() {
+            arrived(&entry.path())
+        } else {
+            (0, 0, None)
+        };
+        total.0 += 1 + inside.0;
+        total.1 += meta.len() + inside.1;
+        total.2 = total.2.max(meta.modified().ok()).max(inside.2);
+    }
+    total
+}
+
+impl StagedPull {
+    /// Copies what is planned into `local_path`. False if it stopped at something that is no
+    /// longer as planned.
+    async fn write(mut self) -> Result<(Self, bool), SyncError> {
+        tokio::task::spawn_blocking(move || {
+            let root = &self.local_path;
+            let failed = |path: &Path, written, replaced, source| SyncError::Write {
+                path: path.to_string_lossy().into_owned(),
+                written,
+                replaced,
+                source,
+            };
+            fs::create_dir_all(root).map_err(|e| failed(root, self.written, self.replaced, e))?;
+            for folder in &self.plan.folders {
+                match fs::create_dir(root.join(folder)) {
+                    Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                        return Err(failed(folder, self.written, self.replaced, e));
+                    }
+                    _ if !is_folder(root, folder) => return Ok((self, false)),
+                    _ => {}
+                }
+            }
+            for PulledFile { path, replaces } in &self.plan.files {
+                let from = self.dir.path().join(path);
+                if !path.parent().is_none_or(|folder| is_folder(root, folder))
+                    || !write_pulled(&from, &root.join(path), *replaces)
+                        .map_err(|e| failed(path, self.written, self.replaced, e))?
+                {
+                    return Ok((self, false));
+                }
+                self.written += 1;
+                self.replaced += usize::from(replaces.is_some());
+            }
+            Ok((self, true))
+        })
+        .await
+        .map_err(|e| SyncError::App(format!("pull task failed: {e}")))?
+    }
+}
+
+/// Whether `folder` in `root` is there without going through a symlink.
+fn is_folder(root: &Path, folder: &Path) -> bool {
+    let mut parts = folder.ancestors().filter(|p| !p.as_os_str().is_empty());
+    parts.all(|part| fs::symlink_metadata(root.join(part)).is_ok_and(|meta| meta.is_dir()))
+}
+
+/// What copying `pulled` into `local_path`, as it is now, would change.
+async fn plan_against(
+    pulled: &Path,
+    remote_path: &str,
+    local_path: &Path,
+) -> Result<PullPlan, SyncError> {
+    let (pulled, local_path) = (pulled.to_owned(), local_path.to_owned());
+    // With a trailing slash, what was pulled does not have the remote folder's name in it.
+    let root = Path::new(remote_path).file_name().map(OsStr::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let matcher = ExcludeMatcher::new(&[])?.inside(root.as_deref());
+        let mut plan = PullPlan::default();
+        plan_pull(&pulled, Path::new(""), &local_path, &matcher, &mut plan)?;
+        Ok(plan)
+    })
+    .await
+    .map_err(|e| SyncError::App(format!("pull task failed: {e}")))?
+}
+
+/// Plans the non-excluded folders and regular files under `src_dir`, leaving out symlinks and files
+/// that are the same locally. Fails if one would be written through a local symlink.
+fn plan_pull(
+    src_dir: &Path,
+    rel_dir: &Path,
+    local_root: &Path,
+    matcher: &ExcludeMatcher,
+    plan: &mut PullPlan,
+) -> Result<(), SyncError> {
+    let mut entries: Vec<_> = fs::read_dir(src_dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let path = rel_dir.join(entry.file_name());
+        if matcher.is_excluded(&path) {
+            plan.excluded_count += 1;
+            continue;
+        }
+        let pulled = entry.metadata()?;
+        if pulled.is_symlink() {
+            plan.skipped_symlinks += 1;
+            continue;
+        }
+
+        let local = local_root.join(&path);
+        let existing = match fs::symlink_metadata(&local) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if existing
+            .as_ref()
+            .is_some_and(|e| e.file_type() != pulled.file_type())
+        {
+            return Err(SyncError::InvalidInput(format!(
+                "\"{}\" in the local folder is a symlink or a different kind of file.",
+                normalize_rel_path(&path)
+            )));
+        }
+
+        if pulled.is_dir() {
+            plan.folders.push(path.clone());
+            plan_pull(&entry.path(), &path, local_root, matcher, plan)?;
+        } else if pulled.is_file() {
+            let replaces = existing.as_ref().map(|_| hash_file(&local)).transpose()?;
+            let same = existing.is_some_and(|e| e.permissions() == pulled.permissions())
+                && replaces == Some(hash_file(&entry.path())?);
+            if !same {
+                plan.files.push(PulledFile { path, replaces });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    io::copy(&mut File::open(path)?, &mut hasher)?;
+    Ok(hasher.finalize().into())
+}
+
+/// Copies one file with its mode and modification time, unless what is at `to` is not what it was
+/// meant to replace. It is renamed into place, so it is never half there and never written through
+/// a symlink.
+fn write_pulled(from: &Path, to: &Path, replaces: Option<[u8; 32]>) -> io::Result<bool> {
+    let mut source = File::open(from)?;
+    let meta = source.metadata()?;
+    let mut file = NamedTempFile::new_in(to.parent().unwrap_or(to))?;
+    io::copy(&mut source, &mut file)?;
+    file.as_file().set_permissions(meta.permissions())?;
+    file.as_file().set_modified(meta.modified()?)?;
+
+    let there = match fs::symlink_metadata(to) {
+        Ok(meta) if meta.is_file() => Some(hash_file(to)?),
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if there != replaces {
+        return Ok(false);
+    }
+    if replaces.is_some() {
+        file.persist(to)?;
+        return Ok(true);
+    }
+    match file.persist_noclobber(to) {
+        Ok(_) => Ok(true),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        // exFAT cannot rename this way; that nothing was there is checked above.
+        Err(e) => Ok(e.file.persist(to).map(|_| true)?),
+    }
 }
 
 impl App {
@@ -602,7 +997,8 @@ impl App {
         })
     }
 
-    /// Pulls `remote_path` from `vm_id` into `local_path`.
+    /// Pulls `remote_path` from `vm_id` into `local_path`, asking first if that replaces files.
+    /// How it goes is in the `pulls` topic too.
     /// When `background` is false, wakes a Paused Machine explicitly via REST before pulling.
     /// When `background` is true, never wakes the Machine and always passes `--no-wake`.
     pub async fn pull_folder(
@@ -611,9 +1007,49 @@ impl App {
         remote_path: &str,
         local_path: &Path,
         background: bool,
-    ) -> Result<PullResult, SyncError> {
-        let remote = normalize_remote_path(Some(remote_path))?
-            .ok_or_else(|| SyncError::InvalidInput("Remote path is required".into()))?;
+    ) -> Result<PullState, SyncError> {
+        // Connecting forgets the pulls of the account before, so not after this one is there.
+        self.setup().await;
+        let (going, mut stopped) = oneshot::channel();
+        let pull = Pull {
+            state: PullState::Running,
+            staged: None,
+            _going: going,
+        };
+        let before = {
+            let mut latest = self.pulls.latest.lock().unwrap();
+            if latest
+                .get(vm_id)
+                .is_some_and(|p| matches!(p.state, PullState::Running | PullState::Writing))
+            {
+                return Err(SyncError::App(
+                    "A pull from this Machine is still running".into(),
+                ));
+            }
+            latest.insert(vm_id.to_owned(), pull)
+        };
+        drop(before);
+        self.emit("pulls", &self.pulls());
+        let result = async {
+            let staged = self
+                .pull_staged(vm_id, remote_path, local_path, background, &mut stopped)
+                .await?;
+            self.set_pull(vm_id, &mut stopped, PullState::Writing, None)?;
+            self.write_or_ask(staged).await
+        }
+        .await;
+        self.pull_ended(vm_id, &mut stopped, result)
+    }
+
+    async fn pull_staged(
+        &self,
+        vm_id: &str,
+        remote_path: &str,
+        local_path: &Path,
+        background: bool,
+        stopped: &mut oneshot::Receiver<()>,
+    ) -> Result<StagedPull, SyncError> {
+        let remote = pull_source(remote_path)?;
         if local_path.as_os_str().is_empty() {
             return Err(SyncError::InvalidInput("Local path is required".into()));
         }
@@ -642,7 +1078,161 @@ impl App {
                 .map_err(|e| SyncError::App(format!("{e:#}")))?;
         }
 
-        pull_with_cli(&cli, &vm.name, &remote, local_path).await
+        // Dropping the pull kills `bruny` and deletes the folder. The wake above always finishes.
+        let folders = self.pulls.folders.clone();
+        tokio::select! {
+            biased;
+            _ = stopped => Err(SyncError::Cancelled),
+            staged = pull_with_cli(&cli, &vm.name, &remote, local_path, folders) => staged,
+        }
+    }
+
+    /// The latest pull from each Machine, by VM id.
+    pub fn pulls(&self) -> BTreeMap<String, PullState> {
+        let latest = self.pulls.latest.lock().unwrap();
+        let states = latest.iter();
+        states
+            .map(|(id, pull)| (id.clone(), pull.state.clone()))
+            .collect()
+    }
+
+    /// Writes the pull the user was asked about. Asks again if the local files have changed since.
+    pub async fn confirm_pull(&self, vm_id: &str, pull_id: &str) -> Result<PullState, SyncError> {
+        let (going, mut stopped) = oneshot::channel();
+        let staged = {
+            let mut latest = self.pulls.latest.lock().unwrap();
+            latest.get_mut(vm_id).and_then(|pull| match &pull.state {
+                PullState::NeedsConfirmation { pull_id: asked, .. } if asked == pull_id => {
+                    pull.state = PullState::Writing;
+                    pull._going = going;
+                    pull.staged.take()
+                }
+                _ => None,
+            })
+        };
+        let staged = staged
+            .ok_or_else(|| SyncError::App("This pull is no longer waiting. Pull again.".into()))?;
+        self.emit("pulls", &self.pulls());
+        let result = self.write_or_ask(staged).await;
+        self.pull_ended(vm_id, &mut stopped, result)
+    }
+
+    /// Stops a pull that is still arriving, or forgets the one the user was asked about.
+    pub fn cancel_pull(&self, vm_id: &str) {
+        self.forget_pulls(|id, state| {
+            let cancellable = matches!(
+                state,
+                PullState::Running | PullState::NeedsConfirmation { .. }
+            );
+            id == vm_id && cancellable
+        });
+    }
+
+    /// Stops and forgets every pull that `which` picks. One that writes finishes that first.
+    pub(crate) fn forget_pulls(&self, which: impl Fn(&str, &PullState) -> bool) {
+        let gone: Vec<_> = {
+            let mut latest = self.pulls.latest.lock().unwrap();
+            let picked = latest.iter().filter(|(id, pull)| which(id, &pull.state));
+            let picked: Vec<_> = picked.map(|(id, _)| id.clone()).collect();
+            picked.iter().filter_map(|id| latest.remove(id)).collect()
+        };
+        if gone.is_empty() {
+            return;
+        }
+        self.emit("pulls", &self.pulls());
+        // Deleting a large folder takes a while.
+        std::thread::spawn(move || drop(gone));
+    }
+
+    /// Stops every pull and waits a moment for their folders to be deleted, before the app ends.
+    pub fn close_pulls(&self) {
+        self.forget_pulls(|_, _| true);
+        let until = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&self.pulls.folders) > 1 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Shows how the pull goes, unless it was stopped.
+    fn set_pull(
+        &self,
+        vm_id: &str,
+        stopped: &mut oneshot::Receiver<()>,
+        state: PullState,
+        staged: Option<StagedPull>,
+    ) -> Result<(), SyncError> {
+        {
+            let mut latest = self.pulls.latest.lock().unwrap();
+            // The entry may be a newer pull's by now.
+            match (stopped.try_recv(), latest.get_mut(vm_id)) {
+                (Err(oneshot::error::TryRecvError::Empty), Some(pull)) => {
+                    pull.state = state;
+                    pull.staged = staged;
+                }
+                _ => return Err(SyncError::Cancelled),
+            }
+        }
+        self.emit("pulls", &self.pulls());
+        Ok(())
+    }
+
+    fn pull_ended(
+        &self,
+        vm_id: &str,
+        stopped: &mut oneshot::Receiver<()>,
+        result: Result<(PullState, Option<StagedPull>), SyncError>,
+    ) -> Result<PullState, SyncError> {
+        match result {
+            Ok((state, staged)) => {
+                self.set_pull(vm_id, stopped, state.clone(), staged)?;
+                Ok(state)
+            }
+            Err(e) => {
+                let error = process::redact(&e.to_string());
+                self.set_pull(vm_id, stopped, PullState::Failed { error }, None)?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Writes `staged`, or hands it back with a question if that would replace files the user has
+    /// not agreed to.
+    async fn write_or_ask(
+        &self,
+        mut staged: StagedPull,
+    ) -> Result<(PullState, Option<StagedPull>), SyncError> {
+        let _writing = self.pulls.writing.lock().await;
+        loop {
+            let plan =
+                plan_against(staged.dir.path(), &staged.remote_path, &staged.local_path).await?;
+            let agreed = plan == staged.plan;
+            staged.plan = plan;
+            let replaced = staged.plan.files.iter().filter(|f| f.replaces.is_some());
+            let replaced: Vec<_> = replaced.map(|f| normalize_rel_path(&f.path)).collect();
+            if !agreed && !replaced.is_empty() {
+                let question = PullState::NeedsConfirmation {
+                    pull_id: uuid::Uuid::new_v4().to_string(),
+                    replaced_count: replaced.len(),
+                    replaced: replaced.into_iter().take(NAMED_FILES).collect(),
+                };
+                return Ok((question, Some(staged)));
+            }
+
+            let done;
+            (staged, done) = staged.write().await?;
+            if done {
+                let result = PullResult {
+                    vm_name: staged.vm_name,
+                    remote_path: staged.remote_path,
+                    local_path: staged.local_path.to_string_lossy().into_owned(),
+                    file_count: staged.written,
+                    excluded_count: staged.plan.excluded_count,
+                    skipped_symlinks: staged.plan.skipped_symlinks,
+                    output: staged.output,
+                };
+                return Ok((PullState::Pulled(result), None));
+            }
+        }
     }
 }
 
@@ -677,6 +1267,15 @@ mod tests {
             "foo/bar/bruny/config.json",
             ".DS_Store",
             "src/.DS_Store",
+            ".ENV",
+            "sub/.Git/hooks/pre-commit",
+            "certs/server.PEM",
+            // The same names to APFS: a long s and a Kelvin sign.
+            "node_module\u{17f}/pkg/index.js",
+            "id.\u{212a}ey",
+            // The same name to HFS+.
+            ".g\u{200c}it/hooks/pre-commit",
+            "\u{feff}.env",
         ];
         for path in excluded {
             assert!(
@@ -704,6 +1303,24 @@ mod tests {
     }
 
     #[test]
+    fn default_excludes_count_the_name_of_the_root() {
+        let inside = |root: &str, extra: &[String]| {
+            let matcher = ExcludeMatcher::new(extra).unwrap();
+            matcher.inside(Some(OsStr::new(root)))
+        };
+        let excluded = |root, path| inside(root, &[]).is_excluded(Path::new(path));
+        assert!(excluded("bruny", "config.json"));
+        assert!(excluded("Bruny", "config.json"));
+        assert!(!excluded("bruny", "notes.txt"));
+        assert!(!excluded("app", "config.json"));
+        for root in ["node_modules", ".git"] {
+            assert!(!excluded(root, "config"));
+            assert!(excluded(root, "pkg/.env"));
+        }
+        assert!(!inside("dist", &["dist".into()]).is_excluded(Path::new("app.js")));
+    }
+
+    #[test]
     fn extra_excludes_match_custom_patterns() {
         let matcher =
             ExcludeMatcher::new(&["*.log".into(), "dist".into(), "tmp/cache".into()]).unwrap();
@@ -713,6 +1330,7 @@ mod tests {
         assert!(matcher.is_excluded(Path::new("packages/ui/dist")));
         assert!(matcher.is_excluded(Path::new("tmp/cache/item")));
         assert!(!matcher.is_excluded(Path::new("src/logger.ts")));
+        assert!(!matcher.is_excluded(Path::new("DIST/BUILD")));
     }
 
     #[test]
@@ -760,5 +1378,169 @@ PORT=3000
             other => panic!("unexpected error: {other}"),
         }
         assert!(!err.to_string().contains("abx_split_across_chunks"));
+    }
+
+    fn staged(files: &[(&str, &str)], local: &Path) -> StagedPull {
+        let dir = TempDir::new().unwrap();
+        for (path, content) in files {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        StagedPull {
+            dir: PullFolder {
+                dir,
+                _counted: Arc::default(),
+            },
+            vm_name: "calm-otter".into(),
+            remote_path: "work/app/".into(),
+            local_path: local.to_owned(),
+            output: String::new(),
+            plan: PullPlan::default(),
+            written: 0,
+            replaced: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_stops_at_a_file_that_changed_after_the_check() {
+        let local = TempDir::new().unwrap();
+        let at = |path: &str| local.path().join(path);
+        fs::write(at("b.txt"), "old").unwrap();
+        let mut pull = staged(&[("a.txt", "theirs"), ("b.txt", "theirs")], local.path());
+        pull.plan = plan_against(pull.dir.path(), "work/app/", local.path())
+            .await
+            .unwrap();
+
+        fs::write(at("b.txt"), "saved meanwhile").unwrap();
+        let (mut pull, done) = pull.write().await.unwrap();
+        assert!(!done);
+        assert_eq!(fs::read_to_string(at("a.txt")).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(at("b.txt")).unwrap(), "saved meanwhile");
+
+        fs::write(at("a.txt"), "made meanwhile").unwrap();
+        pull.plan.files.truncate(1);
+        assert!(!pull.write().await.unwrap().1);
+        assert_eq!(fs::read_to_string(at("a.txt")).unwrap(), "made meanwhile");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pull_stops_at_a_folder_that_became_a_symlink_after_the_check() {
+        let (local, outside) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let mut pull = staged(&[("dist/app.js", "theirs")], local.path());
+        pull.plan = plan_against(pull.dir.path(), "work/app/", local.path())
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path(), local.path().join("dist")).unwrap();
+        assert!(!pull.write().await.unwrap().1);
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    fn app(home: &Path) -> Arc<App> {
+        App::new(
+            crate::paths::AppPaths::under(home),
+            Default::default(),
+            Arc::new(crate::clock::SystemClock),
+            Arc::new(crate::contracts::NoPoolLeaseGuard),
+            Box::new(|_, _| {}),
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_does_not_wait_for_the_folder_to_be_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, local) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let app = app(home.path());
+        let staged = staged(&[("locked/a.txt", "theirs")], local.path());
+        let folder = staged.dir.path().to_owned();
+        let lock = |mode| {
+            let locked = folder.join("locked");
+            fs::set_permissions(locked, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // It cannot be deleted until it is unlocked, which is tried for 0.2s.
+        lock(0o555);
+        let pull = Pull {
+            state: PullState::Running,
+            staged: Some(staged),
+            _going: oneshot::channel().0,
+        };
+        app.pulls.latest.lock().unwrap().insert("vm-1".into(), pull);
+        let start = Instant::now();
+        app.cancel_pull("vm-1");
+        assert!(start.elapsed() < Duration::from_millis(150));
+        lock(0o755);
+        while folder.exists() {
+            assert!(start.elapsed() < Duration::from_secs(5), "not deleted");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_pull_cancelled_as_it_ends_shows_nothing() {
+        let (home, local) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let app = app(home.path());
+        let start = || {
+            let (going, stopped) = oneshot::channel();
+            let pull = Pull {
+                state: PullState::Running,
+                staged: None,
+                _going: going,
+            };
+            let mut latest = app.pulls.latest.lock().unwrap();
+            latest.insert("vm-1".into(), pull);
+            stopped
+        };
+        let question = PullState::NeedsConfirmation {
+            pull_id: "pull-1".into(),
+            replaced_count: 1,
+            replaced: vec!["a.txt".into()],
+        };
+
+        let mut stopped = start();
+        app.cancel_pull("vm-1");
+        let arrived = app.set_pull("vm-1", &mut stopped, PullState::Writing, None);
+        assert!(matches!(arrived, Err(SyncError::Cancelled)));
+        let _newer = start();
+        let waiting = Some(staged(&[("a.txt", "theirs")], local.path()));
+        let ended = app.pull_ended("vm-1", &mut stopped, Ok((question, waiting)));
+        assert!(matches!(ended, Err(SyncError::Cancelled)));
+        assert_eq!(app.pulls()["vm-1"], PullState::Running);
+    }
+
+    #[tokio::test]
+    async fn one_pull_writes_at_a_time() {
+        let (home, local) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let app = app(home.path());
+        let writing = app.pulls.writing.lock().await;
+        let pull = app.write_or_ask(staged(&[("a.txt", "theirs")], local.path()));
+        tokio::pin!(pull);
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut pull).await;
+        assert!(early.is_err());
+        assert!(!local.path().join("a.txt").exists());
+        drop(writing);
+        pull.await.unwrap();
+        assert!(local.path().join("a.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pull_lasts_as_long_as_something_arrives() {
+        let dir = TempDir::new().unwrap();
+        let sh = |script: &str| {
+            let mut cmd = process::command("sh");
+            cmd.args(["-c", script]).current_dir(dir.path());
+            cmd
+        };
+        let quiet = Duration::from_secs(1);
+        let slow = "for i in 1 2 3 4 5 6; do echo $i >> big; sleep 0.4; done; echo done";
+        let output = run_while_arriving(sh(slow), dir.path(), quiet).await;
+        assert_eq!(output.unwrap(), "done\n");
+
+        let stuck = run_while_arriving(sh("sleep 20"), dir.path(), quiet).await;
+        let error = stuck.unwrap_err().to_string();
+        assert!(error.contains("nothing arrived for 1s"), "{error}");
     }
 }

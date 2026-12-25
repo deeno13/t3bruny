@@ -35,6 +35,7 @@ Two concrete design gaps arise from removing `t3boat`'s in-VM watchdog (ADR-0002
 - **Quick Folder Sync (`bruny push` / `pull`):**
   - Used for pushing local uncommitted edits or non-git artifacts into a VM (and pulling outputs back), matching `bruny-pool sync`.
   - Stage outgoing files into a temporary staging directory applying ADR-0002's unified default exclude list (`.git`, `node_modules`, `.env*`, `.envrc`, `*.key`, `*.pem`, `credentials.yml.enc`, `**/bruny/config.json`, `.DS_Store`), scan the exact staged tree for `abx_` (blocking the entire transfer if `abx_` appears in any staged file), and push from that staged copy so files cannot drift between scan and transfer.
+  - Pull into a temporary directory too, and copy only regular files outside the default exclude list into the local folder: never symlinks, and never through a local symlink. Ask before replacing any local file, and write only what was asked about. Never delete local files.
 
 ## Consequences
 

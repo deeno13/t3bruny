@@ -27,7 +27,10 @@ function Snapshots({ machine }: { machine: Machine }) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [asking, setAsking] = useState<Asking | null>(null);
-  const [fork, setFork] = useState<ForkOptions>({ newName: null, count: 1, enableT3Code: managed });
+  const [fork, setFork] = useState<Omit<ForkOptions, "count">>({ newName: null, enableT3Code: managed });
+  /** As typed, so it can be empty or out of range while it is edited. */
+  const [forkCount, setForkCount] = useState("1");
+  const count = Number(forkCount);
   const [busy, setBusy] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -70,7 +73,7 @@ function Snapshots({ machine }: { machine: Machine }) {
 
   const forkFrom = (snapshot: Snapshot | null) =>
     void run("Forking…", async () => {
-      const options = { ...fork, newName: fork.newName?.trim() || null };
+      const options = { ...fork, newName: fork.newName?.trim() || null, count };
       const made = snapshot
         ? await bridge.forkFromSnapshot(snapshot.id, options)
         : await bridge.forkFromMachine(id, options);
@@ -84,7 +87,8 @@ function Snapshots({ machine }: { machine: Machine }) {
     });
 
   const askToFork = (snapshot: Snapshot | null) => {
-    setFork({ newName: null, count: 1, enableT3Code: managed });
+    setFork({ newName: null, enableT3Code: managed });
+    setForkCount("1");
     setAsking({ about: "fork", snapshot });
   };
 
@@ -170,6 +174,7 @@ function Snapshots({ machine }: { machine: Machine }) {
         <ConfirmDialog
           title={`Fork ${asking.snapshot ? title(asking.snapshot) : machine.name}?`}
           confirm="Fork"
+          disabled={!Number.isInteger(count) || count < 1 || count > 10}
           onConfirm={() => forkFrom(asking.snapshot)}
           onCancel={() => setAsking(null)}
         >
@@ -188,8 +193,8 @@ function Snapshots({ machine }: { machine: Machine }) {
               type="number"
               min={1}
               max={10}
-              value={fork.count}
-              onChange={(e) => setFork({ ...fork, count: Math.min(10, Math.max(1, Math.trunc(Number(e.target.value)) || 1)) })}
+              value={forkCount}
+              onChange={(e) => setForkCount(e.target.value)}
             />
           </label>
           <label>

@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
-import { useBridge } from "../../api/bridge";
-import type { Machine } from "../../types";
+import { useBridge, useTopic } from "../../api/bridge";
+import type { Machine, PullResult } from "../../types";
+import { ConfirmDialog } from "../ConfirmDialog";
 import type { DetailsPanel } from "../slots";
 
 const DEFAULT_EXCLUDES = [
@@ -31,17 +32,37 @@ function parseExcludes(raw: string): string[] {
 
 type Mode = "push" | "pull";
 
+const counted = (count: number, noun: string) => `${count} ${count === 1 ? noun : `${noun}s`}`;
+
+function pulledStatus({ fileCount, localPath, excludedCount, skippedSymlinks }: PullResult): string {
+  const left = [
+    excludedCount > 0 && `${excludedCount} excluded`,
+    skippedSymlinks > 0 && `${counted(skippedSymlinks, "symlink")} skipped`,
+  ].filter(Boolean);
+  const detail = left.length > 0 ? ` (${left.join(", ")})` : "";
+  return fileCount === 0
+    ? `Nothing to pull to ${localPath}: every file is excluded or already the same${detail}.`
+    : `Pulled ${counted(fileCount, "file")} to ${localPath}${detail}.`;
+}
+
 function FolderSync({ machine }: { machine: Machine }) {
   const bridge = useBridge();
-  const [mode, setMode] = useState<Mode>("push");
+  // The page may have been closed since the pull started, so what it came to is not kept here.
+  const pull = useTopic("pulls")?.[machine.id];
+  const [chosen, setMode] = useState<Mode | null>(null);
+  const mode = chosen ?? (pull ? "pull" : "push");
   const [pushLocal, setPushLocal] = useState("");
   const [pushRemote, setPushRemote] = useState("");
   const [extraExcludes, setExtraExcludes] = useState("");
   const [pullRemote, setPullRemote] = useState("");
   const [pullLocal, setPullLocal] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
+  const [working, setBusy] = useState(false);
+  const [failure, setError] = useState<string | null>(null);
+  const [pushed, setStatus] = useState<string | null>(null);
+  const busy = working || pull?.kind === "running" || pull?.kind === "writing";
+  const shown = mode === "pull" && !busy ? pull : undefined;
+  const error = shown?.kind === "failed" ? redactSecrets(shown.error) : failure;
+  const status = shown?.kind === "pulled" ? pulledStatus(shown) : pushed;
 
   const pushLocalId = useId();
   const pushRemoteId = useId();
@@ -65,7 +86,7 @@ function FolderSync({ machine }: { machine: Machine }) {
     try {
       const remote = pushRemote.trim() || null;
       const result = await bridge.pushFolder(machine.id, local, remote, parseExcludes(extraExcludes));
-      const files = `${result.fileCount} ${result.fileCount === 1 ? "file" : "files"}`;
+      const files = counted(result.fileCount, "file");
       const detail = result.excludedCount > 0 ? ` (${result.excludedCount} excluded)` : "";
       setStatus(`Pushed ${files} to ${result.remotePath}${detail}.`);
     } catch (reason) {
@@ -75,22 +96,25 @@ function FolderSync({ machine }: { machine: Machine }) {
     }
   };
 
-  const handlePull = async (event: React.FormEvent) => {
-    event.preventDefault();
-    const remote = pullRemote.trim();
-    const local = pullLocal.trim();
-    if (!remote || !local) return;
+  const runPull = async (work: () => Promise<void>) => {
     setBusy(true);
     setError(null);
     setStatus(null);
     try {
-      const result = await bridge.pullFolder(machine.id, remote, local);
-      setStatus(`Pulled ${result.remotePath} to ${result.localPath}.`);
+      await work();
     } catch (reason) {
       setError(redactSecrets(String(reason)));
     } finally {
       setBusy(false);
     }
+  };
+
+  const handlePull = (event: React.FormEvent) => {
+    event.preventDefault();
+    const remote = pullRemote.trim();
+    const local = pullLocal.trim();
+    if (!remote || !local) return;
+    void runPull(() => bridge.pullFolder(machine.id, remote, local));
   };
 
   return (
@@ -163,7 +187,7 @@ function FolderSync({ machine }: { machine: Machine }) {
           </button>
         </form>
       ) : (
-        <form className="sync-form" onSubmit={(e) => void handlePull(e)}>
+        <form className="sync-form" onSubmit={handlePull}>
           <label htmlFor={pullRemoteId}>
             <span>Remote path</span>
             <input
@@ -186,13 +210,24 @@ function FolderSync({ machine }: { machine: Machine }) {
               onChange={(e) => setPullLocal(e.target.value)}
             />
           </label>
-          <button
-            type="submit"
-            className="primary"
-            disabled={busy || pullRemote.trim() === "" || pullLocal.trim() === ""}
-          >
-            {busy ? "Pulling…" : "Pull folder"}
-          </button>
+          <details className="sync-excludes">
+            <summary>Default excludes</summary>
+            <code>{DEFAULT_EXCLUDES.join(", ")}</code>
+          </details>
+          <div className="sync-actions">
+            <button
+              type="submit"
+              className="primary"
+              disabled={busy || pullRemote.trim() === "" || pullLocal.trim() === ""}
+            >
+              {busy ? "Pulling…" : "Pull folder"}
+            </button>
+            {pull?.kind === "running" && (
+              <button type="button" onClick={() => void bridge.cancelPull(machine.id)}>
+                Cancel
+              </button>
+            )}
+          </div>
         </form>
       )}
 
@@ -201,6 +236,25 @@ function FolderSync({ machine }: { machine: Machine }) {
         <p className="sync-status" role="status">
           {status}
         </p>
+      )}
+      {pull?.kind === "needsConfirmation" && (
+        <ConfirmDialog
+          key={pull.pullId}
+          title={`Replace ${counted(pull.replacedCount, "local file")}?`}
+          confirm="Replace"
+          destructive
+          onConfirm={() => void runPull(() => bridge.confirmPull(machine.id, pull.pullId))}
+          onCancel={() => void bridge.cancelPull(machine.id)}
+        >
+          <ul>
+            {pull.replaced.map((file) => (
+              <li key={file}>{file}</li>
+            ))}
+            {pull.replacedCount > pull.replaced.length && (
+              <li>and {pull.replacedCount - pull.replaced.length} more</li>
+            )}
+          </ul>
+        </ConfirmDialog>
       )}
     </div>
   );

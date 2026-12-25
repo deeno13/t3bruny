@@ -24,7 +24,7 @@ import type {
   PoolStatus,
   PortLink,
   Provisioning,
-  PullResult,
+  PullState,
   PushResult,
   Settings,
   Setup,
@@ -42,6 +42,8 @@ export interface Topics {
   provisioning: Provisioning;
   idlePolicy: IdlePolicy;
   idleNudge: IdleNudge[];
+  /** By VM id. */
+  pulls: Record<string, PullState>;
 }
 
 /** Everything the UI asks of the backend: `ipc.ts` in the app, `mock.ts` in tests and a browser. */
@@ -98,7 +100,11 @@ export interface Bridge {
     remotePath: string | null,
     extraExcludes: string[],
   ): Promise<PushResult>;
-  pullFolder(vmId: string, remotePath: string, localPath: string): Promise<PullResult>;
+  /** How it goes, and what it asks, is in `pulls`. */
+  pullFolder(vmId: string, remotePath: string, localPath: string): Promise<void>;
+  confirmPull(vmId: string, pullId: string): Promise<void>;
+  /** Stops a pull that is running, or forgets the one that asks. */
+  cancelPull(vmId: string): Promise<void>;
   detectLaunchers(): Promise<DetectedLaunchers>;
   launchBrunyDesktop(vmId: string): Promise<string>;
   launchTerminal(vmId: string): Promise<void>;

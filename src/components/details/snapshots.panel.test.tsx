@@ -92,6 +92,25 @@ describe("snapshots panel", () => {
     expect(fork).toHaveBeenCalledWith("snap-1", { newName: null, count: 1, enableT3Code: false });
   });
 
+  it("forks only the whole number from 1 to 10 that was typed", async () => {
+    const bridge = renderPanel();
+    const fork = vi.spyOn(bridge, "forkFromMachine");
+    await userEvent.click(screen.getByRole("button", { name: "Instant Fork…" }));
+    const dialog = screen.getByRole("dialog");
+    const count = within(dialog).getByLabelText("Machines");
+    const confirm = within(dialog).getByRole("button", { name: "Fork" });
+
+    for (const refused of ["", "0", "11", "2.5", "-1"]) {
+      await userEvent.clear(count);
+      if (refused) await userEvent.type(count, refused);
+      expect(confirm.hasAttribute("disabled"), refused).toBe(true);
+    }
+    await userEvent.clear(count);
+    await userEvent.type(count, "3");
+    await userEvent.click(confirm);
+    expect(fork).toHaveBeenCalledExactlyOnceWith("vm-1", { newName: null, count: 3, enableT3Code: false });
+  });
+
   it("forks a T3-Managed Machine with T3 Code on unless turned off", async () => {
     const bridge = renderPanel(machine({ localPort: 42700 }));
     const fork = vi.spyOn(bridge, "forkFromMachine");

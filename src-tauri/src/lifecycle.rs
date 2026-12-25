@@ -250,6 +250,7 @@ impl App {
         }
         self.proxies.stop(vm_id).await;
         self.clear_idle_nudge(vm_id);
+        self.forget_pulls(|id, _| id == vm_id);
         self.lifecycle.reap.notify_one();
         Ok(())
     }
