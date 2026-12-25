@@ -18,6 +18,11 @@ pub async fn wake_and_refresh(app: State<'_, Arc<App>>, vm_id: String) -> Reply 
 }
 
 #[tauri::command]
+pub fn dismiss_message(app: State<'_, Arc<App>>, vm_id: String, id: String) -> Reply {
+    app.dismiss_message(&vm_id, &id).map_err(text)
+}
+
+#[tauri::command]
 pub fn dismiss_t3_removal(app: State<'_, Arc<App>>, name: String) -> Reply {
     app.dismiss_t3_removal(&name).map_err(text)
 }

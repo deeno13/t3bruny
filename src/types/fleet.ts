@@ -1,5 +1,13 @@
 export type PowerState = "running" | "paused" | "waking" | "pausing" | "other";
 
+/** A chat message T3 Code shows as sent that the Machine does not have. */
+export interface UndeliveredMessage {
+  id: string;
+  text: string;
+  /** Why T3 Code's server refused it; null while it waits for the Machine. */
+  reason: string | null;
+}
+
 export interface Machine {
   id: string;
   name: string;
@@ -20,6 +28,7 @@ export interface Machine {
   cacheStale: boolean;
   /** Its most recent chat, as recorded. */
   latestThread: string | null;
+  undelivered: UndeliveredMessage[];
 }
 
 export interface Fleet {

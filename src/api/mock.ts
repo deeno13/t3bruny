@@ -62,6 +62,7 @@ export function mockMachine(machine: Partial<Machine> & { name: string }): Machi
     paired: false,
     cacheStale: false,
     latestThread: null,
+    undelivered: [],
     ...machine,
   };
 }
@@ -118,7 +119,21 @@ const TOPICS: Topics = {
       mockMachine({ name: "worker-02" }),
       mockMachine({ name: "calm-otter", powerState: "running", status: "running", localPort: 42700, t3ServerVersion: "0.1.17", paired: true, latestThread: "thread-1" }),
       mockMachine({ name: "worker-01", powerState: "waking" }),
-      mockMachine({ name: "brave-heron", localPort: 42701, paired: true, cacheStale: true, latestThread: "thread-2" }),
+      mockMachine({
+        name: "brave-heron",
+        localPort: 42701,
+        paired: true,
+        cacheStale: true,
+        latestThread: "thread-2",
+        undelivered: [
+          {
+            id: "message-1",
+            text: "Fix the flaky login test, then run the whole suite and open a pull request.",
+            reason: "Thread thread-1 is archived.",
+          },
+          { id: "message-2", text: "Bump the Node version in CI.", reason: null },
+        ],
+      }),
     ],
     refreshedAt: "2026-12-23T08:00:00Z",
     error: null,
@@ -351,6 +366,10 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
     },
     openInT3Code: async (id) => change(id, { paired: true }),
     wakeAndRefresh: async (id) => change(id, { powerState: "running", status: "running", cacheStale: false }),
+    dismissMessage: async (vmId, id) => {
+      const undelivered = topics.fleet.machines.find((m) => m.id === vmId)?.undelivered ?? [];
+      change(vmId, { undelivered: undelivered.filter((message) => message.id !== id) });
+    },
     dismissT3Removal: async (name) =>
       send("fleet", { ...topics.fleet, t3Removals: topics.fleet.t3Removals?.filter((n) => n !== name) }),
     getConnectStatus: async (vmId) => getConnect(vmId),

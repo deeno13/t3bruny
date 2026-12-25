@@ -134,6 +134,9 @@ impl App {
             return Ok(PauseOutcome::SkippedForeignLease(lease));
         }
         self.clear_idle_nudge(vm_id);
+        if let Some(proxy) = self.proxies.machine(vm_id) {
+            proxy.forget_wake();
+        }
         // Nothing to record or ask of a machine that is already frozen.
         if vm.power_state() != PowerState::Paused {
             self.capture_before_pause(vm_id).await;

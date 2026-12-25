@@ -29,6 +29,8 @@ const PASSIVE_CAPTURE: TimeDelta = TimeDelta::seconds(60);
 const LOOK: Duration = Duration::from_secs(1);
 /// How often messages that wait for the machine are tried again.
 const RETRY_QUEUE: TimeDelta = TimeDelta::seconds(30);
+/// For how long a message sent while Bruny could not be reached may still wake the machine.
+const RETRY_WAKE: TimeDelta = TimeDelta::minutes(10);
 /// What a Capture may take. The pause pipeline waits 12s for one: what is there by then is saved.
 const BUDGET: Duration = Duration::from_secs(11);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,11 +57,12 @@ pub(super) async fn supervise(m: Arc<ProxyMachine>) {
             }
             captured_at = None;
             m.note_pause();
-            if m.is_known_asleep() || !m.queue.has_message() {
+            let wake_asked_at = m.wake_asked_at();
+            if !m.queue.has_message() || m.is_known_asleep() && wake_asked_at.is_none() {
                 retried_at = None;
-            } else if is_due(retried_at, RETRY_QUEUE) {
+            } else if is_due(retried_at.max(wake_asked_at), RETRY_QUEUE) {
                 retried_at = Some(m.clock().now());
-                if let Err(e) = m.reconnect(false).await {
+                if let Err(e) = m.retry_queue().await {
                     tracing::info!("messages for {} still wait: {e}", m.vm_id);
                 }
             }
@@ -78,6 +81,16 @@ pub(super) async fn supervise(m: Arc<ProxyMachine>) {
 }
 
 impl ProxyMachine {
+    /// When a message asked for the wake it is still owed. `None` once Bruny answered, the machine
+    /// was woken or paused since, or `RETRY_WAKE` is over.
+    pub(super) fn wake_asked_at(&self) -> Option<DateTime<Utc>> {
+        let paused_at = self.record().and_then(|r| r.paused_at);
+        self.gate.wake_asked_at().filter(|asked_at| {
+            self.clock().now() - *asked_at < RETRY_WAKE
+                && paused_at.is_none_or(|paused_at| paused_at < *asked_at)
+        })
+    }
+
     /// Whether an agent works on the machine. Until T3 was asked, one may.
     pub fn has_active_turn(&self) -> bool {
         self.sees_active_turn()

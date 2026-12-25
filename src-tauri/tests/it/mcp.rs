@@ -197,7 +197,7 @@ async fn rpc(address: SocketAddr, method: &str, params: Value) -> Value {
 }
 
 /// The text a tool answered with, and whether it failed.
-async fn call(address: SocketAddr, name: &str, arguments: Value) -> (String, bool) {
+pub async fn call(address: SocketAddr, name: &str, arguments: Value) -> (String, bool) {
     let params = json!({ "name": name, "arguments": arguments });
     let result = rpc(address, "tools/call", params).await["result"].clone();
     (

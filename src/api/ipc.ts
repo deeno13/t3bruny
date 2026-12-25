@@ -53,6 +53,7 @@ export const ipc: Bridge = {
   enableT3Code: (vmId, switchVersion) => invoke("enable_t3_code", { vmId, switchVersion }),
   openInT3Code: (vmId, threadId) => invoke("open_in_t3_code", { vmId, threadId }),
   wakeAndRefresh: (vmId) => invoke("wake_and_refresh", { vmId }),
+  dismissMessage: (vmId, id) => invoke("dismiss_message", { vmId, id }),
   dismissT3Removal: (name) => invoke("dismiss_t3_removal", { name }),
   getConnectStatus: (vmId) => invoke("get_connect_status", { vmId }),
   enableT3Connect: (vmId) => invoke("enable_t3_connect", { vmId }),

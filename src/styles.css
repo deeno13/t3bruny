@@ -507,6 +507,21 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
   gap: 8px;
 }
 
+.undelivered p {
+  width: 100%;
+  max-height: 7em;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.undelivered span {
+  flex: 1;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
 .t3-access .actions {
   justify-content: start;
 }

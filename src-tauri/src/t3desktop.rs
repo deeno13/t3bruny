@@ -58,6 +58,16 @@ impl App {
         refreshed
     }
 
+    /// The user has seen to a message the machine refused.
+    pub fn dismiss_message(&self, vm_id: &str, id: &str) -> Result<()> {
+        let machine = self.proxies.machine(vm_id);
+        machine
+            .context("its proxy does not run")?
+            .dismiss_message(id)?;
+        self.emit("fleet", &self.fleet());
+        Ok(())
+    }
+
     /// The user has seen to T3 Code's entry of a deleted machine.
     pub fn dismiss_t3_removal(&self, name: &str) -> Result<()> {
         self.store.update(|state| {

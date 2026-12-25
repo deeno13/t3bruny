@@ -3,10 +3,10 @@
 use super::auth::{self, Auth};
 use super::cache::{CaptureManifest, Recordings};
 use super::phase::{PhaseGate, ProxyPhase};
-use super::queue::Queue;
+use super::queue::{Queue, UndeliveredMessage};
 use super::turns::Turns;
 use super::upstream::{Calls, Server};
-use crate::bruny::PowerState;
+use crate::bruny::{BrunyApiError, PowerState};
 use crate::clock::SharedClock;
 use crate::contracts::{ProxyRuntime, Transport, TransportError, TunnelEndpoint};
 use crate::paths::AppPaths;
@@ -180,7 +180,18 @@ impl ProxyMachine {
     /// The tunnel to the machine's T3 server, opened if need be. Never wakes the machine.
     async fn tunnel(&self) -> Result<Server, Unreachable> {
         let token = self.upstream_token()?;
-        match self.context.transport.ensure_tunnel(&self.vm_id).await {
+        let reached = self.context.transport.ensure_tunnel(&self.vm_id).await;
+        let answered = match &reached {
+            Ok(_) => true,
+            // `wake` is up to its caller.
+            Err(TransportError::NotRunning) => false,
+            Err(TransportError::Failed(e)) => !is_unanswered(e),
+        };
+        if answered {
+            // Bruny said that it runs: if it is Paused from here on, someone chose that.
+            self.gate.wake_answered();
+        }
+        match reached {
             Ok(endpoint) => Ok(Server { endpoint, token }),
             Err(TransportError::NotRunning) => Err(Unreachable::Asleep),
             Err(TransportError::Failed(e)) => Err(Unreachable::Failed(redact(&e.to_string()))),
@@ -200,6 +211,21 @@ impl ProxyMachine {
             // What may not wake the machine does not wait for a wake either.
             _ = waking.wait_for(|waking| *waking), if !wake => return Err(Unreachable::Asleep),
         };
+        self.reach(wake).await
+    }
+
+    /// Tries again to deliver the queued messages, waking the machine if one is still owed that.
+    pub(super) async fn retry_queue(&self) -> Result<(), Unreachable> {
+        // An attempt under way delivers them too, and may be the one Bruny refuses.
+        let Ok(_connecting) = self.connecting.try_lock() else {
+            return Ok(());
+        };
+        let wake = self.wake_asked_at().is_some();
+        self.reach(wake).await.map(|_| ())
+    }
+
+    /// `reconnect` for a caller that holds `connecting`.
+    async fn reach(&self, wake: bool) -> Result<Server, Unreachable> {
         if self.gate.is_live() {
             return self.tunnel().await;
         }
@@ -231,6 +257,9 @@ impl ProxyMachine {
         let _waking = Waking(&self.waking);
         tracing::info!("waking {} for T3 Code", self.vm_id);
         let woken = self.context.runtime.request_wake(&self.vm_id).await;
+        if !woken.as_ref().is_err_and(is_unanswered) {
+            self.gate.wake_answered();
+        }
         woken.map_err(|e| Unreachable::WakeFailed(redact(&format!("{e:#}"))))?;
         self.tunnel().await.map_err(|e| match e {
             Unreachable::Asleep => Unreachable::WakeFailed("it stopped again".into()),
@@ -274,15 +303,34 @@ impl ProxyMachine {
         let mut calls = Calls::one_by_one(server).await?;
         loop {
             let answer = calls.call("orchestration.dispatchCommand", next).await?;
-            if let Err(refusal) = answer {
+            let refusal = answer.err().map(|refusal| redact(&refusal));
+            if let Some(refusal) = &refusal {
                 tracing::warn!("{} refused a queued command: {refusal}", self.vm_id);
             }
-            self.queue.delivered()?;
+            self.queue.answered(refusal)?;
+            self.context.runtime.queue_changed();
             match self.queue.first() {
                 Some(command) => next = command,
                 None => return Ok(()),
             }
         }
+    }
+
+    /// The messages the machine refused, and those that wait with nothing under way to deliver them.
+    pub fn undelivered(&self) -> Vec<UndeliveredMessage> {
+        let waiting = !self.gate.is_live()
+            && self.wake_asked_at().is_none()
+            && self.connecting.try_lock().is_ok();
+        self.queue.undelivered(waiting)
+    }
+
+    /// The machine is being paused on purpose: a message sent before that no longer wakes it.
+    pub fn forget_wake(&self) {
+        self.gate.wake_answered();
+    }
+
+    pub fn dismiss_message(&self, id: &str) -> Result<()> {
+        self.queue.dismiss(id)
     }
 
     /// Whether Bruny last reported it as anything but running.
@@ -402,6 +450,11 @@ impl ProxyMachine {
             let _ = stopped.wait_for(|stopped| *stopped).await;
         }
     }
+}
+
+/// Whether the connection to Bruny failed, rather than what was asked of it.
+fn is_unanswered(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(BrunyApiError::Http(_)))
 }
 
 /// Something under way on the machine that its tunnel stays open for.

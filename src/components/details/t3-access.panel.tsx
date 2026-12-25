@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { useBridge } from "../../api/bridge";
-import type { Machine } from "../../types";
+import type { Machine, UndeliveredMessage } from "../../types";
 import type { DetailsPanel } from "../slots";
 
 function T3Access({ machine }: { machine: Machine }) {
   const bridge = useBridge();
   const [busy, setBusy] = useState<"open" | "refresh" | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const { id, localPort, paired, cacheStale, latestThread } = machine;
+  const [copied, setCopied] = useState<string | null>(null);
+  const { id, localPort, paired, cacheStale, latestThread, undelivered } = machine;
   if (localPort === null) return null;
 
   const run = (what: "open" | "refresh", action: Promise<void>) => {
@@ -17,8 +18,36 @@ function T3Access({ machine }: { machine: Machine }) {
   };
   const open = (thread: string | null) => run("open", bridge.openInT3Code(id, thread));
 
+  const fail = (reason: unknown) => setError(String(reason));
+  const copy = async (message: UndeliveredMessage) => {
+    setError(null);
+    await navigator.clipboard.writeText(message.text);
+    setCopied(message.id);
+    window.setTimeout(() => setCopied((current) => (current === message.id ? null : current)), 1500);
+  };
+  const dismiss = (message: UndeliveredMessage) => {
+    setError(null);
+    bridge.dismissMessage(id, message.id).catch(fail);
+  };
+
   return (
     <div className="t3-access">
+      {undelivered.map((message) => (
+        <div key={message.id} className="undelivered" role="group" aria-label="Message not delivered">
+          <p>{message.text}</p>
+          <span className={message.reason === null ? "stale" : "destructive"}>
+            {message.reason ?? "Waiting for the Machine"}
+          </span>
+          <button type="button" onClick={() => void copy(message).catch(fail)}>
+            {copied === message.id ? "Copied" : "Copy"}
+          </button>
+          {message.reason !== null && (
+            <button type="button" onClick={() => dismiss(message)}>
+              Dismiss
+            </button>
+          )}
+        </div>
+      ))}
       {cacheStale && (
         <div>
           <span className="stale">Cached · may be stale</span>

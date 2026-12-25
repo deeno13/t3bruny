@@ -65,6 +65,7 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         sync::cancel_pull,
         t3::open_in_t3_code,
         t3::wake_and_refresh,
+        t3::dismiss_message,
         t3::dismiss_t3_removal,
         connect::get_connect_status,
         connect::enable_t3_connect,

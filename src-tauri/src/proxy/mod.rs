@@ -27,6 +27,7 @@ pub use capture::DEFAULT_IDLE_TEARDOWN_MINUTES;
 pub use machine::{ProxyContext, ProxyMachine, Unreachable};
 pub use manager::ProxyManager;
 pub use phase::ProxyPhase;
+pub use queue::UndeliveredMessage;
 
 use crate::store::write_private;
 use anyhow::{Context, Result};

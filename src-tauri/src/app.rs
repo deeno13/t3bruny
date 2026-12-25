@@ -271,6 +271,7 @@ impl App {
             if let Some(proxy) = self.proxies.machine(&machine.id) {
                 machine.cache_stale = proxy.shows_stale();
                 machine.latest_thread = proxy.latest_thread();
+                machine.undelivered = proxy.undelivered();
             }
         }
         view
@@ -474,5 +475,11 @@ impl ProxyRuntime for Weak<App> {
     async fn request_wake(&self, vm_id: &str) -> Result<()> {
         let app = self.upgrade().context("t3bruny is quitting")?;
         app.wake_machine(vm_id).await
+    }
+
+    fn queue_changed(&self) {
+        if let Some(app) = self.upgrade() {
+            app.emit("fleet", &app.fleet());
+        }
     }
 }

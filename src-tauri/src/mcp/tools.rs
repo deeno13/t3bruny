@@ -199,7 +199,11 @@ fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T> {
 async fn list_machines(app: Arc<App>) -> Result<String> {
     app.signed_in().await?;
     refresh_if_old(&app).await;
-    let fleet = app.fleet();
+    let mut fleet = app.fleet();
+    for machine in &mut fleet.machines {
+        // What the user wrote is not for other agents.
+        machine.undelivered.clear();
+    }
     if fleet.refreshed_at.is_none() {
         let why = fleet.error.as_deref().unwrap_or("Bruny has not answered");
         return Err(anyhow!("could not list the machines: {why}"));

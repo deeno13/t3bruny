@@ -2,6 +2,7 @@
 //! and the T3 servers linked to the machine get to it.
 
 use crate::lifecycle::Desktop;
+use crate::mcp::call;
 use crate::proxy_cache::{A_LOOK, Client, Proxy, VM};
 use crate::support::{page, until, vm};
 use async_trait::async_trait;
@@ -13,6 +14,7 @@ use std::time::Duration;
 use t3bruny_lib::bruny::BrunyEvent;
 use t3bruny_lib::clock::FakeClock;
 use t3bruny_lib::launchers::{LaunchSpec, LauncherError, LauncherRunner};
+use t3bruny_lib::mcp::McpServer;
 use t3bruny_lib::proxy::ProxyPhase;
 use t3bruny_lib::proxy::staleness::changed_since_capture;
 use t3bruny_lib::store::{MachineRecord, State, Store};
@@ -565,4 +567,33 @@ async fn deleting_a_paired_machine_says_what_t3_code_still_lists() {
     assert_eq!(app.fleet().t3_removals, ["calm-otter"]);
     app.dismiss_t3_removal("calm-otter").unwrap();
     assert_eq!(app.fleet().t3_removals, [] as [String; 0]);
+}
+
+#[tokio::test]
+async fn a_refused_message_is_shown_to_the_user_alone_until_dismissed() {
+    let (desktop, ..) = captured(FakeClock::new(at(0))).await;
+    let app = &desktop.app;
+    app.proxies.suspend(VM).await;
+    let queue = app.paths.queue_file(VM);
+    std::fs::create_dir_all(queue.parent().unwrap()).unwrap();
+    let refused = json!([{
+        "type": "message.dispatch", "commandId": "c1", "text": "Fix the login",
+        "refusal": "Thread t1 is archived.",
+    }]);
+    std::fs::write(queue, refused.to_string()).unwrap();
+    app.proxies.start(VM).await.unwrap();
+
+    let shown = serde_json::to_value(app.fleet()).unwrap();
+    let message = json!({"id": "c1", "text": "Fix the login", "reason": "Thread t1 is archived."});
+    assert_eq!(shown["machines"][0]["undelivered"], json!([message]));
+    let mut settings = app.settings();
+    settings.mcp_port = 0;
+    app.save_settings(settings).unwrap();
+    let server = McpServer::new(app.clone());
+    let address = server.start().await.unwrap();
+    let (listed, _) = call(address, "list_machines", json!({})).await;
+    assert!(listed.contains("calm-otter") && !listed.contains("Fix the login"));
+
+    app.dismiss_message(VM, "c1").unwrap();
+    assert_eq!(app.fleet().machines[0].undelivered, []);
 }

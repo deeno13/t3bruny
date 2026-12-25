@@ -62,6 +62,33 @@ describe("T3 access panel", () => {
     await waitFor(() => expect(button("Open in T3 Code")).toBeTruthy());
   });
 
+  it("keeps a refused message until it is dismissed", async () => {
+    const user = userEvent.setup();
+    const bridge = managed({
+      undelivered: [
+        { id: "m1", text: "Fix the login", reason: "Thread t1 is archived." },
+        { id: "m2", text: "Bump Node", reason: null },
+      ],
+    });
+    await renderApp(bridge);
+    const row = await screen.findByRole("button", { name: /calm-otter/ });
+    expect(row.textContent).toContain("Message not delivered");
+    await user.click(row);
+    const [refused, waiting] = screen.getAllByRole("group", { name: "Message not delivered" });
+    expect(refused.textContent).toContain("Fix the login");
+    expect(refused.textContent).toContain("Thread t1 is archived.");
+    expect(waiting.textContent).toContain("Bump Node");
+    expect(waiting.textContent).toContain("Waiting for the Machine");
+    expect(within(waiting).queryByRole("button", { name: "Dismiss" })).toBeNull();
+
+    await user.click(within(refused).getByRole("button", { name: "Copy" }));
+    expect(await navigator.clipboard.readText()).toBe("Fix the login");
+    expect(within(refused).getByRole("button", { name: "Copied" })).toBeTruthy();
+    await user.click(within(refused).getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByText("Fix the login")).toBeNull());
+    expect(screen.getByText("Bump Node")).toBeTruthy();
+  });
+
   it("is not there for a Plain VM", async () => {
     await openDetails(managed({ localPort: null, paired: false }));
     expect(button("Wake and Enable T3 Code")).toBeTruthy();

@@ -1,6 +1,7 @@
 //! The unified fleet: every machine on the account, T3-Managed or Plain VM.
 
 use crate::bruny::{PowerState, Vm};
+use crate::proxy::UndeliveredMessage;
 use crate::store::State;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -42,6 +43,8 @@ pub struct MachineView {
     pub cache_stale: bool,
     /// Its most recent chat, as recorded.
     pub latest_thread: Option<String>,
+    /// Chat messages T3 Code shows as sent that it does not have.
+    pub undelivered: Vec<UndeliveredMessage>,
 }
 
 /// The fleet as Bruny last reported it.
@@ -71,6 +74,7 @@ impl Fleet {
                 paired: record.is_some_and(|r| !r.proxy.client_tokens.is_empty()),
                 cache_stale: false,
                 latest_thread: None,
+                undelivered: Vec::new(),
             }
         };
         FleetView {

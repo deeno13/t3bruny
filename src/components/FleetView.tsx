@@ -62,7 +62,11 @@ export function FleetView({ fleet, onOpen, onNew, onSettings }: Props) {
               <li key={machine.id}>
                 <button type="button" className="machine" onClick={() => onOpen(machine)}>
                   <span className="name">{machine.name}</span>
-                  {machine.cacheStale && <span className="stale">May be stale</span>}
+                  {machine.undelivered.length > 0 ? (
+                    <span className="stale destructive">Message not delivered</span>
+                  ) : (
+                    machine.cacheStale && <span className="stale">May be stale</span>
+                  )}
                   <PowerBadge machine={machine} />
                 </button>
               </li>

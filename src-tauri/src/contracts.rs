@@ -95,6 +95,9 @@ pub trait ProxyRuntime: Send + Sync {
 
     /// Wakes the machine on the user's or an agent's demand; returns once it runs.
     async fn request_wake(&self, vm_id: &str) -> Result<()>;
+
+    /// A machine answered a message queued for it.
+    fn queue_changed(&self) {}
 }
 
 #[cfg(test)]

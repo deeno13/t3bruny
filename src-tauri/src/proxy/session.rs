@@ -309,6 +309,7 @@ impl Session {
             Ok(true) => {
                 self.behind = true;
                 if classify::wakes_when_queued(command) {
+                    self.m.gate.ask_wake();
                     self.reach_awake();
                 }
                 let capture = |r: &mut super::cache::Recorded| Some(r.capture.as_ref()?.sequence());

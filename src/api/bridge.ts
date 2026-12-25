@@ -84,6 +84,7 @@ export interface Bridge {
   /** Until they are paired, T3 Code asks to add the machine instead of showing `threadId`. */
   openInT3Code(vmId: string, threadId: string | null): Promise<void>;
   wakeAndRefresh(vmId: string): Promise<void>;
+  dismissMessage(vmId: string, id: string): Promise<void>;
   dismissT3Removal(name: string): Promise<void>;
   getConnectStatus(vmId: string): Promise<ConnectStatus>;
   enableT3Connect(vmId: string): Promise<ConnectStatus>;

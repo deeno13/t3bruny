@@ -33,6 +33,8 @@ struct State {
     used_at: DateTime<Utc>,
     /// Actions under way on the machine.
     actions: usize,
+    /// When a queued message last asked for a wake that Bruny has not answered yet.
+    wake_asked_at: Option<DateTime<Utc>>,
 }
 
 impl PhaseGate {
@@ -47,6 +49,7 @@ impl PhaseGate {
                 reported,
                 used_at: clock.now(),
                 actions: 0,
+                wake_asked_at: None,
             }),
             phase: watch::Sender::new(phase),
             clock,
@@ -98,6 +101,7 @@ impl PhaseGate {
         if was == ProxyPhase::CachedWhilePaused {
             // Someone woke it: what was recorded may no longer be all there is.
             state.resting = false;
+            state.wake_asked_at = None;
             self.enter(ProxyPhase::CachedWhileRunning);
         }
         false
@@ -108,7 +112,20 @@ impl PhaseGate {
         state.resting = false;
         state.reported = reported;
         state.used_at = self.clock.now();
+        state.wake_asked_at = None;
         self.enter(ProxyPhase::LiveConnected);
+    }
+
+    pub fn ask_wake(&self) {
+        self.state().wake_asked_at = Some(self.clock.now());
+    }
+
+    pub fn wake_answered(&self) {
+        self.state().wake_asked_at = None;
+    }
+
+    pub fn wake_asked_at(&self) -> Option<DateTime<Utc>> {
+        self.state().wake_asked_at
     }
 
     /// The machine was found not to run, whatever Bruny last reported.
