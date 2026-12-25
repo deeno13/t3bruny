@@ -3,11 +3,11 @@
 `t3bruny` runs GitHub Actions on two self-hosted runners to avoid GitHub-hosted minute limits:
 
 - **Agent37 Linux runner (`[self-hosted, linux, x64, agent37]`)**: Runs the `frontend` job (and has Rust 1.98 + Tauri Linux libs pre-installed if needed). Configured with `auto_sleep: true` (`idle_timeout_seconds: 900`) and woken on demand by a GitHub `workflow_job` webhook pointing at its Agent37 public port (`8080`).
-- **Local macOS runner (`[self-hosted, macOS, ARM64]`)**: Runs the `rust` job natively on Apple Silicon via `~/actions-runner` (`svc.sh` LaunchAgent).
+- **Local macOS runner (`[self-hosted, macOS, ARM64]`)**: Runs the `rust` job and builds releases natively on Apple Silicon via `~/actions-runner` (`svc.sh` LaunchAgent).
 
 ## Rebuilding the Agent37 Template
 
-From a host with `AGENT37_API_KEY` configured (e.g. `agent@pool-lock-host`):
+From a host with `AGENT37_API_KEY` configured:
 
 ```bash
 npx -y agent37 templates build ci/agent37-runner \

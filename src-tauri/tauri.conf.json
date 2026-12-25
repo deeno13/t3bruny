@@ -36,6 +36,9 @@
     "category": "DeveloperTool",
     "copyright": "Copyright (c) 2026 Pau Kraft, Copyright (c) 2026 Hafiz",
     "license": "MIT",
+    "macOS": {
+      "signingIdentity": "-"
+    },
     "resources": {
       "../LICENSE": "LICENSE",
       "../NOTICE": "NOTICE"

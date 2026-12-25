@@ -1,18 +1,35 @@
-# Pre-Public Release Sign-Off Checklist (`ready-for-human`)
+# Release Checklist (`ready-for-human`)
 
-Keep `deeno13/t3bruny` private until every automated gate and human sign-off item below is verified.
+`t3bruny` ships as a free, open source macOS download on GitHub Releases. There is no Apple Developer account, so the app is ad-hoc signed and **not notarized**: macOS blocks its first launch until the user allows it.
 
-## Automated Gates (Verified in CI & Local Bundle)
+## Automated Gates
 
-- [x] `cargo fmt --manifest-path src-tauri/Cargo.toml --check`
-- [x] `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`
-- [x] `cargo test --manifest-path src-tauri/Cargo.toml` (including `tests/it/invariants.rs`)
-- [x] `bun run typecheck && bun test && bun run build`
-- [x] `bun run tauri build --bundles app` produces `t3bruny.app` containing verbatim `LICENSE` (`Copyright (c) 2026 Pau Kraft`) and `NOTICE` under `Contents/Resources/`
+CI must be green on the commit you tag:
 
-## Human Sign-Off Gates (`ready-for-human`)
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` (including `tests/it/invariants.rs`)
+- `bun run typecheck`, `bun test` and `bun run build`
 
-- [ ] **Apple Developer code signing & notarization:** Sign `t3bruny.app` / `.dmg` with a `Developer ID Application` certificate, submit to Apple `notarytool`, staple the notarization ticket, and confirm `spctl --assess --verbose=4 --type execute t3bruny.app` passes on a clean macOS machine.
-- [ ] **Live macOS menu bar & actionable notifications check:** Launch the signed `t3bruny.app` on an unlocked macOS desktop, verify tray icon positioning and light/dark popover appearance, approve macOS notification permission, and run the manual checklist in [docs/spikes/macos-idle-nudge-notifications.md](spikes/macos-idle-nudge-notifications.md) (clicking **Pause** and **Snooze 30m** on a live Trial Idle Nudge banner).
-- [ ] **Live Work/Company-plan Native Idle Pause verification:** On a Bruny Work/Company account (if v1 was previously tested only on Trial), verify configuring `idle_pause_minutes` (`10–60m`), activating **Stay Awake** (`idle_pause_minutes: 0`), and confirming the prior value restores cleanly on cancel, expiration, app restart, Mac sleep, and logout.
-- [ ] **Optional Bruny team courtesy note:** Send a short, friendly heads-up note to `help@bruny.dev` before flipping `deeno13/t3bruny` public, noting the unofficial disclaimer and polite polling/plan-tier boundaries.
+[`release.yml`](../.github/workflows/release.yml) fails the release unless:
+
+- the tag matches the version in `package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`
+- the app inside the `.dmg` has Apple silicon and Intel code, carries `LICENSE` and `NOTICE` verbatim, passes `codesign --verify --deep --strict`, and doesn't contain the building Mac's home folder path
+
+## Before Making the Repository Public (blocks 0.1.0)
+
+- [ ] **No self-hosted runner on a public repo:** Remove every runner under **Settings > Actions > Runners**, and the `workflow_job` webhook that wakes the Agent37 one. Taking the labels out of the workflows isn't enough: a fork's pull request can put them back.
+
+## Before Publishing the Draft Release
+
+Blocks 0.1.0:
+
+- [ ] **Dry run:** Run the **Release** workflow by hand from `main` and confirm it passes. It publishes nothing.
+- [ ] **Quarantined install:** Download the `.dmg` from the draft release in a browser on a Mac that has never run `t3bruny`. Check it against `SHA256SUMS`, confirm `xattr -p com.apple.quarantine <file>.dmg` prints a value, drag the app to Applications, and follow the README's install steps until it opens.
+- [ ] **Menu bar and notifications:** In that installed copy, check the tray icon position and the popover in light and dark, allow notifications, and run the manual checklist in [the notification spike](spikes/macos-idle-nudge-notifications.md) (**Pause** and **Snooze 30m** on a live Trial Idle Nudge). If macOS refuses notifications to the ad-hoc signed app, confirm the popover shows the nudge instead and list it as a known limitation.
+
+Can ship as a known limitation in the release notes:
+
+- [ ] **Work/Company Native Idle Pause:** On a Work or Company account, set `idle_pause_minutes` (`10–60m`), turn on **Stay Awake** (`idle_pause_minutes: 0`), and confirm the earlier value comes back on cancel, expiry, app restart, Mac sleep and logout.
+- [ ] **Updating over an older version:** Each ad-hoc build has a new code identity. Replace an installed version with the next one and note whether macOS asks again to open it, to notify, or to run at login. There is no older version to test for 0.1.0.
+- [ ] **Intel Mac:** Launch the app on one. CI only checks that the Intel code is there.
+
+Optional: a short courtesy note to `help@bruny.dev` before going public, covering the unofficial disclaimer, polite polling and plan boundaries. It doesn't block a release.
