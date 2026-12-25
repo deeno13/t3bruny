@@ -16,6 +16,7 @@ dist/
 /target/
 /src-tauri/target/
 /src-tauri/gen/schemas/
+/THIRD-PARTY-LICENSES.txt
 
 # Secrets & local runtime configs (never commit)
 .env

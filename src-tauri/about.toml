@@ -1,0 +1,26 @@
+# The licenses a release may ship. scripts/third-party-licenses.ts fails on any other, in a crate
+# (through cargo-about) or an npm package.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# MPL-2.0 is accepted only for these crates, so that another one fails the release.
+[cssparser]
+accepted = ["MPL-2.0"]
+[cssparser-macros]
+accepted = ["MPL-2.0"]
+[dtoa-short]
+accepted = ["MPL-2.0"]
+[option-ext]
+accepted = ["MPL-2.0"]
+[selectors]
+accepted = ["MPL-2.0"]

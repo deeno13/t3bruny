@@ -23,6 +23,7 @@ CI must be green on the commit you tag:
 Blocks 0.1.0:
 
 - [ ] **Dry run:** Run the **Release** workflow by hand from `main` and confirm it passes. It publishes nothing.
+- [ ] **Third-party licenses:** Read the list under **For the owner to check** in that run's **Collect third-party licenses** step, and confirm you're happy to ship it.
 - [ ] **Quarantined install:** Download the `.dmg` from the draft release in a browser on a Mac that has never run `t3bruny`. Check it against `SHA256SUMS`, confirm `xattr -p com.apple.quarantine <file>.dmg` prints a value, drag the app to Applications, and follow the README's install steps until it opens.
 - [ ] **Menu bar and notifications:** In that installed copy, check the tray icon position and the popover in light and dark, allow notifications, and run the manual checklist in [the notification spike](spikes/macos-idle-nudge-notifications.md) (**Pause** and **Snooze 30m** on a live Trial Idle Nudge). If macOS refuses notifications to the ad-hoc signed app, confirm the popover shows the nudge instead and list it as a known limitation.
 
