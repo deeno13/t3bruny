@@ -4,7 +4,7 @@ export interface PoolStatus {
   /** The lock host, or "local"; null while the pool is off. */
   source: string | null;
   usingFallback: boolean;
-  workers: { name: string; lease: LeaseView | null }[];
+  workers: { name: string; configured: boolean; lease: LeaseView | null }[];
 }
 
 export interface LeaseView {

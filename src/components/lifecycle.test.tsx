@@ -5,6 +5,7 @@ import { createMockBridge, mockMachine } from "../api/mock";
 import { renderApp } from "../test/render";
 
 const lease = { vmId: "vm-worker-01", vmName: "worker-01", host: "mac-mini", label: "ci" };
+const unchecked = { ...lease, host: null, label: "" };
 
 const fleet = (...machines: ReturnType<typeof mockMachine>[]) => ({
   fleet: { machines, refreshedAt: "2026-12-23T08:00:00Z", error: null },
@@ -36,6 +37,18 @@ describe("lifecycle panel", () => {
     await userEvent.click(button("Pause"));
     expect(screen.getByRole("dialog").textContent).toContain("leased by mac-mini (ci)");
     expect(pause).toHaveBeenLastCalledWith("vm-worker-01", false);
+    await userEvent.click(inDialog("Pause anyway"));
+    expect(pause).toHaveBeenLastCalledWith("vm-worker-01", true);
+  });
+
+  it("asks before pausing a Machine whose Lease could not be checked", async () => {
+    const bridge = createMockBridge(fleet(mockMachine({ name: "worker-01", powerState: "running" })));
+    const pause = vi.spyOn(bridge, "pauseMachine").mockResolvedValue({ kind: "skippedForeignLease", ...unchecked });
+    await openDetails(bridge, "worker-01");
+    await userEvent.click(button("Pause"));
+    expect(screen.getByRole("dialog").textContent).toContain(
+      "Its Lease could not be checked. Another computer may be using it.",
+    );
     await userEvent.click(inDialog("Pause anyway"));
     expect(pause).toHaveBeenLastCalledWith("vm-worker-01", true);
   });
@@ -120,6 +133,22 @@ describe("Pause All", () => {
     await userEvent.click(screen.getByLabelText("Include machines leased by other hosts"));
     await userEvent.click(inDialog("Pause All"));
     expect(pauseAll).toHaveBeenLastCalledWith(true);
+  });
+
+  it("lists Machines whose Lease could not be checked and leaves them out unless included", async () => {
+    const bridge = createMockBridge(machines());
+    bridge.foreignLeases = async () => [unchecked];
+    const pauseAll = vi
+      .spyOn(bridge, "pauseAll")
+      .mockResolvedValue({ paused: [], skippedForeign: [unchecked], failed: [] });
+    await renderApp(bridge);
+    await userEvent.click(button("Pause All"));
+    expect(screen.getByRole("dialog").textContent).toContain("worker-01's Lease could not be checked");
+    const include = screen.getByLabelText<HTMLInputElement>("Include machines that may be leased by other hosts");
+    expect(include.checked).toBe(false);
+    await userEvent.click(inDialog("Pause All"));
+    expect(pauseAll).toHaveBeenLastCalledWith(false);
+    expect(screen.getByRole("alert").textContent).toBe("Skipped: worker-01's Lease could not be checked");
   });
 });
 

@@ -82,7 +82,7 @@ function WorkerPool({ machine }: { machine: Machine }) {
         </dl>
       )}
       <div className="pool-actions">
-        {(!lease || lease.stale) && (
+        {known?.configured && !isBurst && (!lease || lease.stale) && (
           <>
             <input aria-label="Lease label" placeholder="Label" value={label} onChange={(e) => setLabel(e.target.value)} />
             <button type="button" disabled={busy} onClick={() => start("acquire")}>

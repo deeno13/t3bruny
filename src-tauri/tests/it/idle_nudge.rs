@@ -22,16 +22,22 @@ const MINUTE: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct Pool {
     leased: AtomicBool,
+    /// Its Leases cannot be read.
+    unchecked: AtomicBool,
 }
 
 #[async_trait]
 impl LeaseGuard for Pool {
     async fn check_pause_allowed(&self, _: &str) -> LeaseCheck {
-        LeaseCheck::Allowed
+        if self.unchecked.load(Ordering::SeqCst) {
+            LeaseCheck::Unknown
+        } else {
+            LeaseCheck::Allowed
+        }
     }
 
     async fn is_leased(&self, _: &str) -> bool {
-        self.leased.load(Ordering::SeqCst)
+        self.leased.load(Ordering::SeqCst) || self.unchecked.load(Ordering::SeqCst)
     }
 }
 
@@ -268,6 +274,23 @@ async fn a_lease_or_stay_awake_holds_the_nudge_back() {
             .unwrap()
             .contains(&MANAGED.to_owned())
     );
+}
+
+#[tokio::test]
+async fn a_nudge_outlasts_leases_that_cannot_be_read() {
+    let desktop = Desktop::new("trial", &[(PLAIN, "worker-01", "running")], "exit 0").await;
+    desktop.app.check_idle_machines().await;
+    assert_eq!(desktop.delivered(), 1);
+    desktop.pool.unchecked.store(true, Ordering::SeqCst);
+    desktop.later(5, 2.0).await;
+    let refused = desktop.app.pause_from_nudge(PLAIN).await.unwrap_err();
+    assert!(refused.to_string().contains("could not be checked"));
+    assert_eq!(desktop.posts(), 0);
+    assert_eq!(desktop.pending(), [PLAIN]);
+
+    desktop.pool.unchecked.store(false, Ordering::SeqCst);
+    desktop.later(5, 2.0).await;
+    assert_eq!(desktop.delivered(), 1, "asked once");
 }
 
 #[tokio::test]

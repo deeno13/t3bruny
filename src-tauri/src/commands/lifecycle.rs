@@ -17,6 +17,7 @@ pub async fn pause_machine(
 ) -> Reply<PauseOutcome> {
     let options = PauseOptions {
         include_foreign_leased,
+        ..PauseOptions::default()
     };
     app.pause_machine_pipeline(&vm_id, options)
         .await

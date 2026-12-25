@@ -6,6 +6,7 @@ pub mod macos;
 
 use crate::app::App;
 use crate::bruny::{BrunyRestClient, PowerState, Vm, VmMetrics};
+use crate::contracts::LeaseCheck;
 use crate::idle_policy::PlanTier;
 use crate::lifecycle::{PauseOptions, PauseOutcome};
 use crate::provision::remote::{self, RemoteT3};
@@ -177,7 +178,10 @@ impl App {
         let mut eligible = Vec::new();
         for vm in running {
             if self.leases.is_leased(&vm.name).await {
-                self.clear_idle_nudge(&vm.id);
+                // Leases that can't be read for a moment say nothing of a nudge already sent.
+                if self.leases.check_pause_allowed(&vm.name).await != LeaseCheck::Unknown {
+                    self.clear_idle_nudge(&vm.id);
+                }
             } else {
                 eligible.push(vm);
             }
@@ -358,16 +362,21 @@ impl App {
         }
     }
 
-    /// **Pause**, as the user chose on a nudge. A Machine another host leases stays running.
+    /// **Pause**, as the user chose on a nudge. A Machine another host leases, or may, stays
+    /// running.
     pub async fn pause_from_nudge(&self, vm_id: &str) -> Result<()> {
-        let options = PauseOptions {
-            include_foreign_leased: false,
-        };
-        let outcome = self.pause_machine_pipeline(vm_id, options).await?;
-        self.clear_idle_nudge(vm_id);
+        let outcome = self
+            .pause_machine_pipeline(vm_id, PauseOptions::default())
+            .await?;
         if let PauseOutcome::SkippedForeignLease(lease) = outcome {
-            bail!("{} is leased by {}", lease.vm_name, lease.host);
+            let Some(host) = lease.host else {
+                // The nudge stays in the popover: the machine still runs, maybe unused.
+                bail!("the Lease on {} could not be checked", lease.vm_name);
+            };
+            self.clear_idle_nudge(vm_id);
+            bail!("{} is leased by {host}", lease.vm_name);
         }
+        self.clear_idle_nudge(vm_id);
         Ok(())
     }
 

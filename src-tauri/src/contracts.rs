@@ -49,7 +49,7 @@ pub trait LeaseGuard: Send + Sync {
     /// Whether this host may pause the machine; asked first by every pause.
     async fn check_pause_allowed(&self, vm_name: &str) -> LeaseCheck;
 
-    /// Whether anyone, this host included, has a Lease on the machine.
+    /// Whether anyone, this host included, has a Lease on the machine, or may.
     async fn is_leased(&self, vm_name: &str) -> bool;
 }
 
@@ -61,6 +61,9 @@ pub enum LeaseCheck {
         label: String,
         expires_at: DateTime<Utc>,
     },
+    /// The Leases could not be checked, so another computer may hold one on this Worker or Burst
+    /// Fork.
+    Unknown,
 }
 
 /// No Worker Pool: nothing is leased.

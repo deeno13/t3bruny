@@ -13,8 +13,9 @@ use t3bruny_lib::app::{App, AuthState};
 use t3bruny_lib::bruny::AuthEnv;
 use t3bruny_lib::clock::{FakeClock, SharedClock, SystemClock};
 use t3bruny_lib::lifecycle::{PauseOptions, PauseOutcome};
+use t3bruny_lib::mcp::tools;
 use t3bruny_lib::paths::AppPaths;
-use t3bruny_lib::store::WorkerPoolSettings;
+use t3bruny_lib::store::{TrackedBurst, WorkerPoolSettings};
 use t3bruny_lib::worker_pool::lock_store::{Acquire, Holder, LockStore, Release};
 use t3bruny_lib::worker_pool::{PoolOutcome, WorkerPoolLeaseGuard, host_short};
 
@@ -625,11 +626,166 @@ async fn pause_and_pause_all_skip_a_foreign_leased_worker() {
         .pause_machine_pipeline("vm-worker-01", PauseOptions::default())
         .await
         .unwrap();
-    assert!(matches!(outcome, PauseOutcome::SkippedForeignLease(l) if l.host == "laptop"));
+    assert!(
+        matches!(outcome, PauseOutcome::SkippedForeignLease(l) if l.host.as_deref() == Some("laptop"))
+    );
     let summary = app.pause_all(false).await.unwrap();
     assert_eq!(summary.paused, ["worker-02"]);
     assert_eq!(summary.skipped_foreign.len(), 1);
     assert_eq!(desktop.bruny.count("POST /v1/vms/vm-worker-01/actions"), 0);
+}
+
+/// Calls an MCP tool as an agent would.
+async fn agent(app: &Arc<App>, name: &str, arguments: Value) -> anyhow::Result<String> {
+    let tool = tools::core().into_iter().find(|tool| tool.name == name);
+    (tool.unwrap().run)(app.clone(), arguments).await
+}
+
+/// The `code` of a failure that only the user can get past.
+fn code(error: anyhow::Error) -> String {
+    let error: Value = serde_json::from_str(&error.to_string()).unwrap();
+    error["code"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn an_unreachable_lock_host_leaves_shared_machines_running_unless_included() {
+    let burst = "burst-1224-020000";
+    let desktop = Desktop::new("lock-host").await;
+    desktop.unreachable_lock_host();
+    desktop.machines(&["worker-01", burst, "calm-otter"], "running");
+    desktop.pausable("calm-otter");
+    let app = &desktop.app;
+    app.refresh_fleet().await;
+
+    // Another computer may hold either, so neither is paused unasked.
+    let listed = app.foreign_leases().await;
+    let listed: Vec<_> = listed.iter().map(|l| l.vm_name.as_str()).collect();
+    assert_eq!(listed, ["worker-01", burst]);
+
+    let outcome = app
+        .pause_machine_pipeline("vm-worker-01", PauseOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(outcome).unwrap(),
+        json!({
+            "kind": "skippedForeignLease",
+            "vmId": "vm-worker-01",
+            "vmName": "worker-01",
+            "host": null,
+            "label": "",
+        })
+    );
+    for name in ["worker-01", burst] {
+        let refused = agent(app, "pause_machine", json!({ "machine": name })).await;
+        assert_eq!(code(refused.unwrap_err()), "desktop_confirmation_required");
+        assert!(app.leases.is_leased(name).await, "{name}");
+    }
+    assert!(!app.leases.is_leased("calm-otter").await);
+
+    let summary = app.pause_all(false).await.unwrap();
+    assert_eq!(summary.paused, ["calm-otter"]);
+    let skipped: Vec<_> = summary.skipped_foreign.iter().map(|l| &l.vm_name).collect();
+    assert_eq!(skipped, ["worker-01", burst]);
+    for name in ["worker-01", burst] {
+        let action = format!("POST /v1/vms/vm-{name}/actions");
+        assert_eq!(desktop.bruny.count(&action), 0, "{name}");
+        desktop.pausable(name);
+    }
+
+    let summary = app.pause_all(true).await.unwrap();
+    assert!(summary.skipped_foreign.is_empty() && summary.failed.is_empty());
+    assert!(summary.paused.contains(&"worker-01".to_owned()));
+    assert!(summary.paused.contains(&burst.to_owned()));
+}
+
+#[tokio::test]
+async fn leases_that_cannot_be_read_hold_back_only_the_workers() {
+    let desktop = Desktop::new("").await;
+    let locks = AppPaths::under(desktop.home()).pool_lock_dir().to_owned();
+    fs::create_dir_all(locks.parent().unwrap()).unwrap();
+    fs::write(&locks, "not a directory").unwrap();
+    desktop.machines(&["worker-01", "calm-otter"], "running");
+    desktop.pausable("calm-otter");
+    let app = &desktop.app;
+
+    let refused = agent(app, "pause_machine", json!({ "machine": "worker-01" })).await;
+    assert_eq!(code(refused.unwrap_err()), "desktop_confirmation_required");
+    assert!(app.leases.is_leased("worker-01").await);
+
+    let paused = agent(app, "pause_machine", json!({ "machine": "calm-otter" })).await;
+    assert!(paused.unwrap().contains("paused"));
+    assert!(!app.leases.is_leased("calm-otter").await);
+
+    // With the pool off the Workers are Machines like any other.
+    desktop.configure(|pool| pool.enabled = false);
+    assert!(!app.leases.is_leased("worker-01").await);
+    desktop.pausable("worker-01");
+    let paused = agent(app, "pause_machine", json!({ "machine": "worker-01" })).await;
+    assert!(paused.unwrap().contains("paused"));
+}
+
+#[tokio::test]
+async fn release_asks_again_when_the_lock_host_is_lost_before_the_pause() {
+    let desktop = Desktop::new("lock-host").await;
+    let lock_host = desktop.reachable_lock_host();
+    let ssh = desktop.home().join("path/ssh");
+    let answered = desktop.home().join("answered");
+    fs::rename(&ssh, desktop.home().join("real-ssh")).unwrap();
+    fake_executable(
+        &ssh,
+        &format!(
+            "[ -e '{answered}' ] && exit 255\n: > '{answered}'\nexec '{real}' \"$@\"",
+            answered = answered.display(),
+            real = desktop.home().join("real-ssh").display(),
+        ),
+    );
+    python(
+        &lock_host,
+        &["acquire", "worker-01", "own", &host_short(), "ci", "600"],
+    );
+    desktop.machines(&["worker-01"], "running");
+
+    let outcome = desktop
+        .app
+        .pool_release("worker-01", false, false, false)
+        .await
+        .unwrap();
+    assert_eq!(outcome, PoolOutcome::NeedsConfirmation);
+    assert_eq!(desktop.bruny.count("POST /v1/vms/vm-worker-01/actions"), 0);
+}
+
+#[tokio::test]
+async fn an_agent_cannot_lease_a_burst_fork_to_have_release_delete_it() {
+    let burst = "burst-1224-020000";
+    let desktop = Desktop::new("").await;
+    desktop.machines(&[burst], "running");
+    let app = &desktop.app;
+    // This install's own Burst Fork, whose Lease is gone.
+    let owner = app.pool_owner().unwrap();
+    app.store
+        .update(|state| {
+            state.tracked_bursts.insert(
+                burst.into(),
+                TrackedBurst {
+                    vm_name: burst.into(),
+                    vm_id: format!("vm-{burst}"),
+                    owner,
+                    created_at: DateTime::UNIX_EPOCH,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    let taken = agent(app, "pool_acquire", json!({ "worker": burst })).await;
+    assert!(taken.is_err(), "{taken:?}");
+    assert_eq!(desktop.locks(), json!({}));
+
+    let refused = agent(app, "pool_release", json!({ "worker": burst })).await;
+    assert_eq!(code(refused.unwrap_err()), "desktop_confirmation_required");
+    let delete = format!("DELETE /v1/vms/vm-{burst}");
+    assert_eq!(desktop.bruny.count(&delete), 0);
 }
 
 #[tokio::test]

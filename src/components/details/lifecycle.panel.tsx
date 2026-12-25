@@ -89,7 +89,9 @@ function Lifecycle({ machine }: { machine: Machine }) {
       {asking?.about === "leased" && (
         <ConfirmDialog title={`Pause ${name}?`} confirm="Pause anyway" onConfirm={() => void pause(true)} onCancel={cancel}>
           <p>
-            It is leased by {asking.lease.host} ({asking.lease.label}).
+            {asking.lease.host === null
+              ? "Its Lease could not be checked. Another computer may be using it."
+              : `It is leased by ${asking.lease.host} (${asking.lease.label}).`}
           </p>
         </ConfirmDialog>
       )}

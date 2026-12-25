@@ -3,7 +3,10 @@ import { useBridge } from "../api/bridge";
 import type { ForeignLease, Machine, PauseAllSummary } from "../types";
 import { ConfirmDialog } from "./ConfirmDialog";
 
-const leasedBy = (lease: ForeignLease) => `${lease.vmName} is leased by ${lease.host} (${lease.label})`;
+const leasedBy = (lease: ForeignLease) =>
+  lease.host === null
+    ? `${lease.vmName}'s Lease could not be checked`
+    : `${lease.vmName} is leased by ${lease.host} (${lease.label})`;
 
 interface Props {
   machines: Machine[];
@@ -65,7 +68,9 @@ export function PauseAll({ machines, onProblems }: Props) {
               </ul>
               <label>
                 <input type="checkbox" checked={include} onChange={(e) => setInclude(e.target.checked)} />
-                Include machines leased by other hosts
+                {asking.some((lease) => lease.host === null)
+                  ? "Include machines that may be leased by other hosts"
+                  : "Include machines leased by other hosts"}
               </label>
             </>
           )}

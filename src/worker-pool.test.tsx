@@ -20,7 +20,7 @@ function pool(status: Partial<PoolStatus> = {}, lease: typeof LEASE | null = nul
     brunyPoolDetected: false,
     source: "local",
     usingFallback: false,
-    workers: [{ name: "worker-01", lease }],
+    workers: [{ name: "worker-01", configured: true, lease }],
     ...status,
   });
   return bridge;
@@ -41,6 +41,13 @@ describe("Worker Pool panel", () => {
     await userEvent.type(screen.getByLabelText("Lease label"), "tests");
     await userEvent.click(button("Acquire"));
     expect(acquire).toHaveBeenCalledWith("worker-01", "tests", false);
+  });
+
+  it("offers no Acquire for a Worker of another computer", async () => {
+    const workers = [{ name: "worker-01", configured: false, lease: { ...LEASE, stale: true } }];
+    await openWorker(pool({ workers }));
+    expect(button("Force Unlock…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Acquire" })).toBeNull();
   });
 
   it("warns and asks before acquiring on local locks only", async () => {
@@ -123,6 +130,7 @@ describe("Worker Pool panel", () => {
     await renderApp(bridge);
     await userEvent.click(await screen.findByRole("button", { name: /burst-manual/ }));
     await screen.findByRole("heading", { name: "Worker Pool" });
+    expect(screen.queryByRole("button", { name: "Acquire" })).toBeNull();
     await userEvent.click(button("Release & Delete"));
     expect(release).toHaveBeenLastCalledWith("burst-manual", false, false, false);
     expect(await screen.findByText("This Machine was not created as a Burst Fork by t3bruny.")).toBeTruthy();

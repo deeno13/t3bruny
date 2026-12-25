@@ -40,6 +40,8 @@ pub struct PoolStatus {
 #[serde(rename_all = "camelCase")]
 pub struct PoolWorker {
     pub name: String,
+    /// Whether it is one of this computer's Workers, which alone can be acquired.
+    pub configured: bool,
     pub lease: Option<LeaseView>,
 }
 
@@ -121,6 +123,7 @@ impl App {
             .chain(others)
             .map(|name| PoolWorker {
                 name: name.clone(),
+                configured: pool.workers.contains(name),
                 lease: snapshot
                     .locks
                     .get(name)
@@ -147,6 +150,13 @@ impl App {
         burst: bool,
     ) -> Result<PoolOutcome> {
         let pool = self.enabled_pool()?;
+        // Any other name could be a Burst Fork, which Release deletes.
+        if let Some(worker) = worker {
+            ensure!(
+                pool.workers.iter().any(|name| name == worker),
+                "{worker} is not one of the Worker Pool's Workers"
+            );
+        }
         let opened = self.pool_open(&pool).await?;
         if opened.using_fallback && !confirm_local_fallback {
             return Ok(PoolOutcome::NeedsConfirmation);
@@ -359,11 +369,15 @@ impl App {
                 // Asks the Lease guard again, so a Lease taken meanwhile still counts.
                 let options = PauseOptions {
                     include_foreign_leased: force,
+                    include_unchecked: confirm_local_fallback,
                 };
                 if let PauseOutcome::SkippedForeignLease(lease) =
                     self.pause_machine_pipeline(&vm.id, options).await?
                 {
-                    return Ok(leased(lease.host, lease.label));
+                    return Ok(match lease.host {
+                        Some(host) => leased(host, lease.label),
+                        None => PoolOutcome::NeedsConfirmation,
+                    });
                 }
             }
         }
@@ -498,25 +512,33 @@ impl WorkerPoolLeaseGuard {
         let _ = self.app.set(Arc::downgrade(app));
     }
 
-    /// The Leases, if the pool is on and they can be read.
-    async fn leases(&self) -> Option<Opened> {
-        let app = self.app.get()?.upgrade()?;
-        let pool = app.enabled_pool().ok()?;
-        app.pool_open(&pool)
+    /// The Leases, if the pool is on and they can be read, and whether another computer may have
+    /// one on `vm_name` that they do not show.
+    async fn leases(&self, vm_name: &str) -> (Option<Opened>, bool) {
+        let Some(app) = self.app.get().and_then(Weak::upgrade) else {
+            return (None, false);
+        };
+        let Ok(pool) = app.enabled_pool() else {
+            return (None, false);
+        };
+        let opened = app
+            .pool_open(&pool)
             .await
             .inspect_err(|e| tracing::warn!("could not read the Leases: {e:#}"))
-            .ok()
+            .ok();
+        let pooled = vm_name.starts_with("burst-") || pool.workers.iter().any(|w| w == vm_name);
+        let unchecked = pooled && opened.as_ref().is_none_or(|o| o.using_fallback);
+        (opened, unchecked)
     }
 }
 
 #[async_trait]
 impl LeaseGuard for WorkerPoolLeaseGuard {
     async fn check_pause_allowed(&self, vm_name: &str) -> LeaseCheck {
-        let lease = self
-            .leases()
-            .await
-            .and_then(|opened| opened.snapshot.foreign(vm_name, &host_short()));
+        let (opened, unchecked) = self.leases(vm_name).await;
+        let lease = opened.and_then(|opened| opened.snapshot.foreign(vm_name, &host_short()));
         match lease {
+            None if unchecked => LeaseCheck::Unknown,
             None => LeaseCheck::Allowed,
             Some(lease) => LeaseCheck::LeasedElsewhere {
                 expires_at: DateTime::from_timestamp(lease.expires_at, 0).unwrap_or_default(),
@@ -527,8 +549,7 @@ impl LeaseGuard for WorkerPoolLeaseGuard {
     }
 
     async fn is_leased(&self, vm_name: &str) -> bool {
-        self.leases()
-            .await
-            .is_some_and(|opened| opened.snapshot.live(vm_name).is_some())
+        let (opened, unchecked) = self.leases(vm_name).await;
+        unchecked || opened.is_some_and(|opened| opened.snapshot.live(vm_name).is_some())
     }
 }

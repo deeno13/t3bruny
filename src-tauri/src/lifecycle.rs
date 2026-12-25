@@ -51,15 +51,18 @@ impl Lifecycle {
 pub struct PauseOptions {
     /// Pause even a machine another host holds a Lease on.
     pub include_foreign_leased: bool,
+    /// Pause even a machine whose Lease could not be checked.
+    pub include_unchecked: bool,
 }
 
-/// A machine left running because another host holds its Lease.
+/// A machine left running because another host holds its Lease, or may.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForeignLease {
     pub vm_id: String,
     pub vm_name: String,
-    pub host: String,
+    /// `None`, with an empty `label`, when the Lease could not be checked.
+    pub host: Option<String>,
     pub label: String,
 }
 
@@ -126,6 +129,7 @@ impl App {
         let vm_name = vm.name.clone();
         if !options.include_foreign_leased
             && let Some(lease) = self.foreign_lease(&vm).await
+            && !(options.include_unchecked && lease.host.is_none())
         {
             return Ok(PauseOutcome::SkippedForeignLease(lease));
         }
@@ -169,6 +173,7 @@ impl App {
             .map_err(explain)?;
         let options = PauseOptions {
             include_foreign_leased,
+            ..PauseOptions::default()
         };
         let pauses = self.awake(vms).into_iter().map(|vm| async move {
             let outcome = self.pause_machine_pipeline(&vm.id, options).await;
@@ -269,15 +274,17 @@ impl App {
     }
 
     async fn foreign_lease(&self, vm: &Vm) -> Option<ForeignLease> {
-        match self.leases.check_pause_allowed(&vm.name).await {
-            LeaseCheck::Allowed => None,
-            LeaseCheck::LeasedElsewhere { host, label, .. } => Some(ForeignLease {
-                vm_id: vm.id.clone(),
-                vm_name: vm.name.clone(),
-                host,
-                label,
-            }),
-        }
+        let (host, label) = match self.leases.check_pause_allowed(&vm.name).await {
+            LeaseCheck::Allowed => return None,
+            LeaseCheck::LeasedElsewhere { host, label, .. } => (Some(host), label),
+            LeaseCheck::Unknown => (None, String::new()),
+        };
+        Some(ForeignLease {
+            vm_id: vm.id.clone(),
+            vm_name: vm.name.clone(),
+            host,
+            label,
+        })
     }
 
     /// Records a T3-Managed Machine's state while it can, and never holds up the pause.

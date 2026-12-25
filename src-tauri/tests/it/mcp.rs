@@ -946,7 +946,7 @@ async fn leaves_the_local_lock_fallback_to_the_user() {
     assert_eq!(status["usingFallback"], true);
     assert_eq!(
         status["workers"][0],
-        json!({ "name": "worker-02", "lease": null })
+        json!({ "name": "worker-02", "configured": true, "lease": null })
     );
 
     let why = needs_the_user(address, "pool_acquire", json!({ "burst": true })).await;

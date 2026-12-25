@@ -197,6 +197,7 @@ fn operation(id: &str, kind: &str, status: &str) -> Value {
 
 pub const PAUSE: PauseOptions = PauseOptions {
     include_foreign_leased: false,
+    include_unchecked: false,
 };
 
 fn paused(name: &str) -> PauseOutcome {
@@ -351,6 +352,7 @@ async fn a_foreign_lease_is_skipped_unless_overridden() {
     desktop.pausable("vm-1", "worker-01");
     let options = PauseOptions {
         include_foreign_leased: true,
+        ..PauseOptions::default()
     };
     let outcome = desktop.app.pause_machine_pipeline("vm-1", options).await;
     assert_eq!(outcome.unwrap(), paused("worker-01"));

@@ -1,8 +1,9 @@
-/** A machine left running because another host holds its Lease. */
+/** A machine left running because another host holds its Lease, or may. */
 export interface ForeignLease {
   vmId: string;
   vmName: string;
-  host: string;
+  /** `null`, with an empty `label`, when the Lease could not be checked. */
+  host: string | null;
   label: string;
 }
 

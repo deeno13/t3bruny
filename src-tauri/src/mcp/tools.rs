@@ -4,7 +4,7 @@
 use crate::app::App;
 use crate::bruny::PowerState;
 use crate::catalog::StarterPackage;
-use crate::lifecycle::PauseOptions;
+use crate::lifecycle::{ForeignLease, PauseOptions, PauseOutcome};
 use crate::port_links;
 use crate::provision::NewMachine;
 use crate::telemetry::{METRICS_INTERVAL, MetricsSnapshot};
@@ -226,10 +226,20 @@ async fn wake_machine(app: Arc<App>, arguments: Value) -> Result<String> {
 
 async fn pause_machine(app: Arc<App>, arguments: Value) -> Result<String> {
     let (id, _) = machine(&app, &arguments, "machine").await?;
-    let options = PauseOptions {
-        include_foreign_leased: false,
-    };
-    let outcome = app.pause_machine_pipeline(&id, options).await?;
+    let outcome = app
+        .pause_machine_pipeline(&id, PauseOptions::default())
+        .await?;
+    if let PauseOutcome::SkippedForeignLease(ForeignLease {
+        host: None,
+        vm_name,
+        ..
+    }) = &outcome
+    {
+        return Err(needs_the_user(&format!(
+            "The Lease on {vm_name} could not be checked, so another computer may be using it. \
+             Pausing it needs the user's confirmation in t3bruny."
+        )));
+    }
     Ok(serde_json::to_string(&outcome)?)
 }
 
@@ -417,8 +427,12 @@ fn pool_answer(outcome: PoolOutcome) -> Result<String> {
         ),
         _ => return Ok(serde_json::to_string(&outcome)?),
     };
+    Err(needs_the_user(&message))
+}
+
+fn needs_the_user(message: &str) -> anyhow::Error {
     let error = json!({ "code": "desktop_confirmation_required", "message": message });
-    Err(anyhow!("{error}"))
+    anyhow!("{error}")
 }
 
 /// The id and name of the machine the argument called `key` means.
