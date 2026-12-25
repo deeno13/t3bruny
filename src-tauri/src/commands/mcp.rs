@@ -5,7 +5,7 @@ use tauri::State;
 
 #[tauri::command]
 pub async fn get_mcp_status(mcp: State<'_, Arc<McpServer>>) -> Reply<McpStatus> {
-    Ok(mcp.status().await)
+    mcp.status().await.map_err(text)
 }
 
 #[tauri::command]

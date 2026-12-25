@@ -22,6 +22,8 @@ use t3bruny_lib::worker_pool::host_short;
 use t3bruny_lib::worker_pool::lock_store::{Holder, LockStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+const TOKEN: &str = "mcp-secret";
+
 const EXCLUDED: [&str; 5] = [
     "delete_machine",
     "unlock_delete_lock",
@@ -91,6 +93,7 @@ impl Desktop {
             ..app.settings()
         })
         .unwrap();
+        use_test_token(&app);
         Self { bruny, root, app }
     }
 
@@ -172,6 +175,17 @@ impl Desktop {
     }
 }
 
+/// Gives the app the token that `send` and `call` show.
+pub fn use_test_token(app: &App) {
+    app.store
+        .update(|state| {
+            state.mcp_token = Some(TOKEN.into());
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Shows the token, unless `headers` say otherwise.
 async fn send(
     address: SocketAddr,
     method: Method,
@@ -182,6 +196,9 @@ async fn send(
     let mut request = reqwest::Client::new()
         .request(method, format!("http://{address}{path}"))
         .body(body.to_owned());
+    if !headers.iter().any(|(name, _)| *name == "authorization") {
+        request = request.bearer_auth(TOKEN);
+    }
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
@@ -287,6 +304,70 @@ async fn any_origin_and_any_foreign_host_are_forbidden() {
         assert!(raw(address, head).await.contains(" 403 "), "{head}");
     }
     assert_eq!(desktop.bruny.requests(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn only_the_token_opens_it() {
+    let desktop = Desktop::new().await;
+    let (_server, address) = desktop.serve().await;
+    let wake = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wake_machine","arguments":{"machine":"dev"}}}"#;
+
+    for authorization in [
+        "",
+        "Bearer",
+        "Bearer ",
+        "Bearer wrong",
+        TOKEN,
+        "Basic mcp-secret",
+    ] {
+        for method in [Method::POST, Method::GET] {
+            let headers = [("authorization", authorization)];
+            let (status, body) = send(address, method, "/mcp", &headers, wake).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{authorization:?}");
+            assert_eq!(body, "");
+        }
+    }
+    let head = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    assert!(raw(address, head).await.contains(" 401 "));
+    assert_eq!(desktop.bruny.requests(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn the_token_is_random_and_outlives_a_restart() {
+    let tokens = [(), ()].map(|()| {
+        let root = tempfile::tempdir().unwrap();
+        let open = || {
+            App::new(
+                AppPaths::under(root.path()),
+                AuthEnv::default(),
+                Arc::new(SystemClock),
+                Arc::new(Pool),
+                Box::new(|_, _| {}),
+            )
+            .unwrap()
+        };
+        let token = open().mcp_token().unwrap();
+        assert_eq!(open().mcp_token().unwrap(), token);
+        token
+    });
+    assert_eq!(tokens[0].len(), 43);
+    assert_ne!(tokens[0], tokens[1]);
+}
+
+#[tokio::test]
+async fn registers_the_token_without_showing_it() {
+    let desktop = Desktop::new().await;
+    let (server, _) = desktop.serve().await;
+
+    let status = server.register(Client::ClaudeCode).await.unwrap();
+
+    assert!(status.clients[0].registered);
+    assert!(!serde_json::to_string(&status).unwrap().contains(TOKEN));
+    let config = desktop.root.path().join("home/.claude.json");
+    let config: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    let server = &config["mcpServers"]["t3bruny"];
+    assert_eq!(server["url"], status.endpoint);
+    assert_eq!(server["headers"]["Authorization"], "Bearer mcp-secret");
 }
 
 #[tokio::test]
@@ -483,20 +564,34 @@ async fn moves_to_another_port_only_if_it_can() {
 
     assert!(server.set_port(taken_port).await.is_err());
     assert!(server.set_port(0).await.is_err());
-    assert_eq!(server.status().await.port, first.port());
+    assert_eq!(server.status().await.unwrap().port, first.port());
+
+    assert_eq!(desktop.app.mcp_token().unwrap(), TOKEN);
 
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = free.local_addr().unwrap().port();
     drop(free);
     let status = server.set_port(port).await.unwrap();
+    let token = desktop.app.mcp_token().unwrap();
+    assert_ne!(token, TOKEN);
     assert_eq!(status.endpoint, endpoint(port));
     assert_eq!(desktop.app.settings().mcp_port, port);
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    assert_eq!(rpc(address, "ping", json!({})).await["result"], json!({}));
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    for (token, expected) in [
+        (token.as_str(), StatusCode::OK),
+        (TOKEN, StatusCode::UNAUTHORIZED),
+    ] {
+        let bearer = format!("Bearer {token}");
+        let headers = [("authorization", bearer.as_str())];
+        let (status, _) = send(address, Method::POST, "/mcp", &headers, ping).await;
+        assert_eq!(status, expected);
+    }
     let gone = || std::net::TcpStream::connect(first).is_err();
     crate::support::until("the old port to close", gone).await;
     // The same port again is no conflict with itself.
     server.set_port(port).await.unwrap();
+    assert_eq!(desktop.app.mcp_token().unwrap(), token);
 }
 
 #[tokio::test]
@@ -515,9 +610,12 @@ async fn a_taken_port_is_reported() {
 
     assert!(server.start().await.is_err());
 
-    let status = server.status().await;
+    let status = server.status().await.unwrap();
     assert_eq!(status.port, port);
     assert!(status.error.unwrap().contains("could not listen"));
+    // Whatever has the port would be shown the token.
+    assert!(server.register(Client::Codex).await.is_err());
+    assert!(!desktop.root.path().join("home/.codex/config.toml").exists());
 }
 
 #[test]
@@ -528,7 +626,7 @@ fn settings_saved_before_the_server_get_its_default_port() {
 
 fn configs() -> (tempfile::TempDir, ClientConfigs) {
     let root = tempfile::tempdir().unwrap();
-    let configs = ClientConfigs::new(&AppPaths::under(root.path()));
+    let configs = ClientConfigs::new(&AppPaths::under(root.path()), TOKEN.into());
     (root, configs)
 }
 
@@ -543,6 +641,8 @@ fn read(configs: &ClientConfigs, client: Client) -> String {
 }
 
 const URL: &str = "http://127.0.0.1:42699/mcp";
+/// What Codex is told to send.
+const HEADERS: &str = r#"http_headers = { Authorization = "Bearer mcp-secret" }"#;
 
 /// Registers, checks it says so, and that doing it again changes nothing.
 fn register(configs: &ClientConfigs, client: Client) -> String {
@@ -592,7 +692,12 @@ fn claude_code_keeps_everything_else_in_order() {
         config["mcpServers"],
         json!({
             "other": { "type": "stdio", "command": "other" },
-            "t3bruny": { "type": "http", "url": URL, "timeout": 5 }
+            "t3bruny": {
+                "type": "http",
+                "url": URL,
+                "headers": { "Authorization": "Bearer mcp-secret" },
+                "timeout": 5
+            }
         })
     );
 }
@@ -616,7 +721,9 @@ model = "x"
     for line in before.lines() {
         assert!(text.contains(line), "{line}");
     }
-    assert!(text.contains(&format!("[mcp_servers.t3bruny]\nurl = \"{URL}\"")));
+    assert!(text.contains(&format!(
+        "[mcp_servers.t3bruny]\nurl = \"{URL}\"\n{HEADERS}"
+    )));
 
     // Another port, and an entry that used to start a command.
     write(
@@ -627,7 +734,7 @@ model = "x"
     let text = register(&configs, Client::Codex);
     assert_eq!(
         text,
-        format!("[mcp_servers.t3bruny]\ntool_timeout_sec = 90\nurl = \"{URL}\"\n")
+        format!("[mcp_servers.t3bruny]\ntool_timeout_sec = 90\nurl = \"{URL}\"\n{HEADERS}\n")
     );
 
     write(
@@ -659,7 +766,10 @@ fn antigravity_keeps_the_other_servers() {
     let config: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         config["mcpServers"],
-        json!({ "cua-driver": other, "t3bruny": { "serverUrl": URL } })
+        json!({ "cua-driver": other, "t3bruny": {
+            "serverUrl": URL,
+            "headers": { "Authorization": "Bearer mcp-secret" }
+        } })
     );
 
     // An older install, which has only the former file.
@@ -669,6 +779,77 @@ fn antigravity_keeps_the_other_servers() {
     fs::write(&former, "").unwrap();
     assert_eq!(configs.path(Client::Antigravity), former);
     register(&configs, Client::Antigravity);
+}
+
+#[test]
+fn an_agent_without_the_token_is_not_registered() {
+    let (_root, configs) = configs();
+    for (client, text) in [
+        (
+            Client::ClaudeCode,
+            json!({ "mcpServers": { "t3bruny": { "type": "http", "url": URL } } }).to_string(),
+        ),
+        (
+            Client::Codex,
+            format!("[mcp_servers.t3bruny]\nurl = \"{URL}\"\n"),
+        ),
+        (
+            Client::Antigravity,
+            json!({ "mcpServers": { "t3bruny": {
+                "serverUrl": URL,
+                "headers": { "Authorization": "Bearer old" }
+            } } })
+            .to_string(),
+        ),
+    ] {
+        write(&configs, client, &text);
+        register(&configs, client);
+    }
+}
+
+#[test]
+fn other_headers_are_kept() {
+    let (_root, configs) = configs();
+    let server = json!({ "headers": { "X-Mine": "1" }, "headersHelper": "old" });
+    for client in [Client::ClaudeCode, Client::Antigravity] {
+        write(
+            &configs,
+            client,
+            &json!({ "mcpServers": { "t3bruny": server } }).to_string(),
+        );
+        let config: Value = serde_json::from_str(&register(&configs, client)).unwrap();
+        let server = &config["mcpServers"]["t3bruny"];
+        assert_eq!(
+            server["headers"],
+            json!({ "X-Mine": "1", "Authorization": "Bearer mcp-secret" })
+        );
+        assert!(server.get("headersHelper").is_none());
+    }
+    write(
+        &configs,
+        Client::Codex,
+        "[mcp_servers.t3bruny]\nbearer_token_env_var = \"OLD\"\n\n[mcp_servers.t3bruny.http_headers]\nX-Mine = \"1\" # mine\n",
+    );
+    let text = register(&configs, Client::Codex);
+    assert!(text.contains("X-Mine = \"1\" # mine\nAuthorization = \"Bearer mcp-secret\"\n"));
+    assert!(!text.contains("bearer_token_env_var"), "{text}");
+}
+
+#[test]
+fn a_broken_config_is_reported_without_the_token() {
+    let (_root, configs) = configs();
+    write(
+        &configs,
+        Client::Codex,
+        &format!("[mcp_servers.t3bruny]\n{HEADERS} oops\n"),
+    );
+
+    let error = configs.status(URL)[1].error.clone().unwrap();
+
+    assert!(
+        error.contains("not valid TOML") && !error.contains(TOKEN),
+        "{error}"
+    );
 }
 
 #[test]
@@ -698,7 +879,7 @@ fn a_config_that_cannot_be_read_is_left_alone() {
 }
 
 #[test]
-fn keeps_permissions_and_writes_through_symlinks() {
+fn hides_the_token_from_other_users_and_writes_through_symlinks() {
     use std::os::unix::fs::PermissionsExt;
     let (root, configs) = configs();
     let real = root.path().join("dotfiles.toml");
@@ -707,6 +888,10 @@ fn keeps_permissions_and_writes_through_symlinks() {
     let link = configs.path(Client::Codex);
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
+    // Left by a registration that was cut short.
+    let left = root.path().join("dotfiles.toml.t3bruny.tmp");
+    fs::write(&left, "").unwrap();
+    fs::set_permissions(&left, fs::Permissions::from_mode(0o644)).unwrap();
 
     register(&configs, Client::Codex);
     register(&configs, Client::ClaudeCode);
@@ -714,7 +899,7 @@ fn keeps_permissions_and_writes_through_symlinks() {
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
     assert!(fs::read_to_string(&real).unwrap().contains(URL));
     let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(real), 0o640);
+    assert_eq!(mode(real), 0o600);
     assert_eq!(mode(configs.path(Client::ClaudeCode)), 0o600);
 }
 

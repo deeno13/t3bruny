@@ -2,7 +2,7 @@
 //! and the T3 servers linked to the machine get to it.
 
 use crate::lifecycle::Desktop;
-use crate::mcp::call;
+use crate::mcp::{call, use_test_token};
 use crate::proxy_cache::{A_LOOK, Client, Proxy, VM};
 use crate::support::{page, until, vm};
 use async_trait::async_trait;
@@ -589,6 +589,7 @@ async fn a_refused_message_is_shown_to_the_user_alone_until_dismissed() {
     let mut settings = app.settings();
     settings.mcp_port = 0;
     app.save_settings(settings).unwrap();
+    use_test_token(app);
     let server = McpServer::new(app.clone());
     let address = server.start().await.unwrap();
     let (listed, _) = call(address, "list_machines", json!({})).await;

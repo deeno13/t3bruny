@@ -251,6 +251,8 @@ pub struct State {
     /// The `owner` of this install's Leases, made once. Kept out of `settings`, which the UI
     /// writes back whole.
     pub pool_owner: Option<String>,
+    /// What an agent shows the embedded MCP server. A new port gets a new one.
+    pub mcp_token: Option<String>,
     /// VM ids of forks not yet given a T3 identity of their own.
     pub pending_forks: BTreeSet<String>,
     /// Burst Forks this install created, by VM name.

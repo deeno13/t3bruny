@@ -206,6 +206,7 @@ async fn invariant_5_and_6_mcp_localhost_only_origin_host_guards_and_excluded_to
     })
     .unwrap();
 
+    let token = app.mcp_token().unwrap();
     let server = McpServer::new(app);
     let addr = server.start().await.unwrap();
     assert!(
@@ -237,8 +238,18 @@ async fn invariant_5_and_6_mcp_localhost_only_origin_host_guards_and_excluded_to
         .unwrap();
     assert_eq!(host_resp.status(), StatusCode::FORBIDDEN);
 
+    // A local process without the token must be rejected with 401.
+    let no_token = client.post(&url).json(&list_body).send().await.unwrap();
+    assert_eq!(no_token.status(), StatusCode::UNAUTHORIZED);
+
     // Valid loopback request lists tools and never exposes the 5 forbidden destructive tools.
-    let ok_resp = client.post(&url).json(&list_body).send().await.unwrap();
+    let ok_resp = client
+        .post(&url)
+        .bearer_auth(token)
+        .json(&list_body)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(ok_resp.status(), StatusCode::OK);
     let payload: Value = ok_resp.json().await.unwrap();
     let names: Vec<&str> = payload["result"]["tools"]

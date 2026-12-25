@@ -1,17 +1,19 @@
 //! The embedded MCP server coding agents on this computer drive t3bruny through (ADR-0005):
-//! streamable HTTP on 127.0.0.1, one JSON response per request. Local processes are trusted; the
-//! `Origin` and `Host` checks keep web pages out. Adapted from t3boat (see NOTICE).
+//! streamable HTTP on 127.0.0.1, one JSON response per request. Only agents registered in Settings
+//! have its token; the `Origin` and `Host` checks keep web pages out. Adapted from t3boat (see
+//! NOTICE).
 
 pub mod clients;
 pub mod tools;
 
 use crate::app::App;
 use crate::process::redact;
+use crate::proxy::auth::random_token;
 use anyhow::{Context, Result, bail};
 use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-use axum::http::header::{HOST, ORIGIN};
+use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -52,6 +54,17 @@ pub fn endpoint(port: u16) -> String {
     format!("http://127.0.0.1:{port}/mcp")
 }
 
+impl App {
+    /// The token of the MCP server, made on first use.
+    pub fn mcp_token(&self) -> Result<String> {
+        if let Some(token) = self.store.read(|state| state.mcp_token.clone()) {
+            return Ok(token);
+        }
+        self.store
+            .update(|state| Ok(state.mcp_token.get_or_insert_with(random_token).clone()))
+    }
+}
+
 /// What a request is answered from.
 struct Service {
     app: Arc<App>,
@@ -88,7 +101,8 @@ impl McpServer {
     pub async fn start(&self) -> Result<SocketAddr> {
         let mut listening = self.listening.lock().await;
         let port = self.service.app.settings().mcp_port;
-        match self.bind(port).await {
+        let token = self.service.app.mcp_token()?;
+        match self.bind(port, &token).await {
             Ok((address, stop)) => {
                 *listening = Listening {
                     server: Some((address.port(), stop)),
@@ -103,7 +117,8 @@ impl McpServer {
         }
     }
 
-    /// Moves to another port and saves it, staying where it was if that one cannot be had.
+    /// Moves to another port and saves it, staying where it was if that one cannot be had. The
+    /// token changes too: agents still set up for the old port show it to whatever is there next.
     pub async fn set_port(&self, port: u16) -> Result<McpStatus> {
         if port == 0 {
             bail!("The port must be between 1 and 65535");
@@ -111,50 +126,58 @@ impl McpServer {
         {
             let mut listening = self.listening.lock().await;
             let served = listening.server.as_ref().map(|(port, _)| *port);
-            let server = match served == Some(port) {
-                true => None,
-                false => Some(self.bind(port).await?),
-            };
-            let mut settings = self.service.app.settings();
-            settings.mcp_port = port;
-            self.service.app.save_settings(settings)?;
-            if let Some((address, stop)) = server {
+            if served != Some(port) {
+                let token = random_token();
+                let (address, stop) = self.bind(port, &token).await?;
+                let mut settings = self.service.app.settings();
+                settings.mcp_port = port;
+                self.service.app.save_settings(settings)?;
+                self.service.app.store.update(|state| {
+                    state.mcp_token = Some(token);
+                    Ok(())
+                })?;
                 *listening = Listening {
                     server: Some((address.port(), stop)),
                     error: None,
                 };
             }
         }
-        Ok(self.status().await)
+        self.status().await
     }
 
-    pub async fn status(&self) -> McpStatus {
+    pub async fn status(&self) -> Result<McpStatus> {
+        let token = self.service.app.mcp_token()?;
         let listening = self.listening.lock().await;
         let served = listening.server.as_ref().map(|(port, _)| *port);
         let port = served.unwrap_or_else(|| self.service.app.settings().mcp_port);
         let endpoint = endpoint(port);
-        McpStatus {
+        Ok(McpStatus {
             port,
-            clients: ClientConfigs::new(&self.service.app.paths).status(&endpoint),
+            clients: ClientConfigs::new(&self.service.app.paths, token).status(&endpoint),
             endpoint,
             error: listening.error.clone(),
-        }
+        })
     }
 
-    /// Adds this server to the agent's user config.
+    /// Adds this server to the agent's user config, unless something else may have its port: that
+    /// would be shown the token.
     pub async fn register(&self, client: Client) -> Result<McpStatus> {
-        let endpoint = self.status().await.endpoint;
-        ClientConfigs::new(&self.service.app.paths).register(client, &endpoint)?;
-        Ok(self.status().await)
+        if self.listening.lock().await.server.is_none() {
+            bail!("The MCP server isn't running");
+        }
+        let endpoint = self.status().await?.endpoint;
+        let token = self.service.app.mcp_token()?;
+        ClientConfigs::new(&self.service.app.paths, token).register(client, &endpoint)?;
+        self.status().await
     }
 
     /// Loopback only, whatever the port.
-    async fn bind(&self, port: u16) -> Result<(SocketAddr, oneshot::Sender<()>)> {
+    async fn bind(&self, port: u16, token: &str) -> Result<(SocketAddr, oneshot::Sender<()>)> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
             .with_context(|| format!("could not listen on 127.0.0.1:{port}"))?;
         let address = listener.local_addr()?;
-        let router = router(self.service.clone());
+        let router = router(self.service.clone(), token);
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let served = axum::serve(listener, router).with_graceful_shutdown(async {
@@ -169,10 +192,12 @@ impl McpServer {
 }
 
 /// Only POST is routed, so GET and DELETE get 405: there is no event stream or session.
-fn router(service: Arc<Service>) -> Router {
+fn router(service: Arc<Service>, token: &str) -> Router {
+    let bearer: Arc<str> = format!("Bearer {token}").into();
     Router::new()
         .route("/mcp", post(handle))
         // Around everything, unknown paths and methods included.
+        .layer(middleware::from_fn_with_state(bearer, registered_only))
         .layer(middleware::from_fn(local_only))
         .with_state(service)
 }
@@ -193,6 +218,15 @@ async fn local_only(request: Request, next: Next) -> Response {
         .is_none_or(|a| is_loopback(a.as_str()));
     if headers.contains_key(ORIGIN) || !local_host || !local_target {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+/// Keeps other local processes out: only a registered agent's config has the token.
+async fn registered_only(State(bearer): State<Arc<str>>, request: Request, next: Next) -> Response {
+    let shown = request.headers().get(AUTHORIZATION);
+    if shown.is_none_or(|shown| shown.as_bytes() != bearer.as_bytes()) {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(request).await
 }

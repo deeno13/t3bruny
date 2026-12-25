@@ -31,7 +31,7 @@ Meanwhile, `bruny 0.6.8` natively detects coding-agent activity, terminal/SSH/li
 5. **Localhost trust model & polite polling:**
    - Bind Sleep-Aware Proxy and MCP servers strictly to `127.0.0.1`.
    - **Sleep-Aware Proxy** retains upstream `t3boat` pairing codes, bearer tokens, and auth tickets.
-   - **Embedded MCP server** rejects any request carrying an `Origin` header and any non-loopback `Host` header, explicitly adopting local-process trust (same model as `t3boat`) paired with ADR-0005's destructive-action gates.
+   - **Embedded MCP server** rejects any request carrying an `Origin` header and any non-loopback `Host` header, and requires a per-install bearer token, paired with ADR-0005's destructive-action gates.
    - Poll VM lists at `30–60s` (slower when hidden), full popover metrics at `~60s` only while open, background Trial idle metrics at `5m` only for running machines, cache catalog endpoints (`/v1/regions`, `/v1/plans`, `/v1/images`) daily, and use `?wait=20` long-poll with backoff for operations.
 
 ## Consequences
