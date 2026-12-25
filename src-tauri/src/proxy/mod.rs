@@ -93,6 +93,13 @@ pub async fn serve(machine: Arc<ProxyMachine>, port: u16) -> Result<(u16, JoinHa
 }
 
 fn router(machine: Arc<ProxyMachine>) -> Router {
+    // For other T3 servers only, so without the CORS headers of the rest.
+    let links = Router::new()
+        .route("/mcp", any(link::mcp))
+        .route("/mcp/{*path}", any(link::mcp))
+        .route("/oauth/mcp/token", post(link::token))
+        .route("/oauth/mcp/{*path}", any(link::step))
+        .layer(middleware::from_fn(no_web_page));
     Router::new()
         .route("/.well-known/t3/environment", get(descriptor))
         .route("/oauth/token", post(oauth_token))
@@ -109,12 +116,9 @@ fn router(machine: Arc<ProxyMachine>) -> Router {
             "/api/orchestration/threads/{thread}/bounded",
             get(thread_snapshot),
         )
-        .route("/mcp", any(link::mcp))
-        .route("/mcp/{*path}", any(link::mcp))
-        .route("/oauth/mcp/token", post(link::token))
-        .route("/oauth/mcp/{*path}", any(link::step))
         .fallback(fallback)
         .layer(middleware::from_fn(cors))
+        .merge(links)
         .layer(middleware::from_fn(local_host_only))
         .with_state(machine)
 }
@@ -135,6 +139,15 @@ fn is_loopback(host: &str) -> bool {
         _ => host,
     };
     name.eq_ignore_ascii_case("localhost") || matches!(name, "127.0.0.1" | "[::1]")
+}
+
+/// A browser sends `Origin` with what a web page asks for, and a T3 server does not. T3 Code's own
+/// window never calls the routes of a link here: the page that approves one is not served.
+async fn no_web_page(req: Request, next: Next) -> Response {
+    if req.headers().contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
 }
 
 /// The renderer runs at `t3code://app`; the real server allows any origin, so does the proxy.

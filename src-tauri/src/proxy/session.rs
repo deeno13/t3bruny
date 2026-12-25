@@ -1,13 +1,13 @@
 //! One T3 Code RPC socket. While the machine is live, messages pass through to its T3 server and
 //! the answers are recorded. While it is not, the socket stays open and the recordings answer; what
-//! they cannot answer reaches for the machine if a person asked, and waits for it otherwise. Once
-//! the machine is live again the socket closes, for T3 Code to connect anew and catch up. Adapted
-//! from t3boat (see NOTICE).
+//! they cannot answer reaches for the machine if a person asked. Otherwise it waits for it, or soon
+//! fails if it is a call the proxy does not know. Once the machine is live again the socket closes,
+//! for T3 Code to connect anew and catch up. Adapted from t3boat (see NOTICE).
 
 use super::assets;
 use super::cache::request_key;
 use super::classify;
-use super::machine::{Action, ProxyMachine, Unreachable};
+use super::machine::{Action, ProxyMachine, Reach, Unreachable};
 use super::phase::ProxyPhase;
 use super::threads::{self, ThreadFlags};
 use super::upstream::{self, FrameParts, Upstream, id_key, messages, rpc_target};
@@ -16,6 +16,7 @@ use crate::contracts::TunnelEndpoint;
 use crate::process::redact;
 use anyhow::Result;
 use axum::extract::ws::{CloseFrame, Message as DownMsg, WebSocket};
+use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -35,8 +36,13 @@ const CONNECT_RETRY: Duration = Duration::from_secs(1);
 const LOOK: Duration = Duration::from_secs(1);
 /// How long it leaves a machine alone that is reported running but was found not to be.
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
+/// How long a call that wakes nothing waits for the machine to be woken by something else.
+const PATIENCE: Duration = Duration::from_secs(3);
 /// How long a socket about to close waits for the calls that woke the machine.
 const FINISH: Duration = Duration::from_secs(600);
+/// What a terminal of a sleeping machine shows. T3 Code takes what is typed only once it was shown
+/// a running shell, and clears the text as it is shown the real one.
+const TYPE_TO_WAKE: &str = "The machine is asleep. Type to wake it.\r\n";
 /// Closes the socket of a client that saw recordings, now that there is more to see.
 const BACK: &str = "the machine is back";
 
@@ -55,6 +61,8 @@ enum Internal {
     Up(String),
     /// The connection counted by `Session::connection` ended.
     UpstreamLost(u32),
+    /// The call with this id was held for `PATIENCE`.
+    Overdue(Value),
 }
 
 pub(super) async fn run(machine: Arc<ProxyMachine>, socket: WebSocket, client_query: String) {
@@ -73,13 +81,13 @@ pub(super) async fn run(machine: Arc<ProxyMachine>, socket: WebSocket, client_qu
         held: Vec::new(),
         parked: HashSet::new(),
         reaching: false,
-        wake_next: false,
+        reach_next: None,
         behind: false,
         closes_at: None,
         looked_at: Instant::now(),
         tx,
     };
-    session.connect(false);
+    session.connect(Reach::Look);
     let mut look = tokio::time::interval(LOOK);
     let stopped = machine.stopped();
     tokio::pin!(stopped);
@@ -151,8 +159,8 @@ struct Session {
     parked: HashSet<String>,
     /// Whether an attempt to reach the machine is under way.
     reaching: bool,
-    /// Whether to wake the machine if that attempt finds it asleep.
-    wake_next: bool,
+    /// How far to go next if that attempt does not reach it.
+    reach_next: Option<Reach>,
     /// Whether recordings answered: the client has to catch up once the machine is live.
     behind: bool,
     /// Set once live again: when to close even if calls are still under way.
@@ -201,6 +209,30 @@ fn needs_machine(request: &Value) -> bool {
 
 fn is_user_action(request: &Value) -> bool {
     classify::is_user_action(tag(request), &request["payload"])
+}
+
+/// Whether nobody may have asked for it, although a person's request looks the same.
+fn may_be_unasked(request: &Value) -> bool {
+    let tag = tag(request);
+    classify::is_unasked(tag, &request["payload"]) || classify::fills_a_panel(tag)
+}
+
+/// What T3 Code attaches to while the machine sleeps, for `TYPE_TO_WAKE`.
+fn sleeping_terminal(attach: &Value, now: DateTime<Utc>) -> Value {
+    let snapshot = json!({
+        "threadId": attach["threadId"],
+        "terminalId": attach["terminalId"],
+        "cwd": attach["cwd"].as_str().unwrap_or("~"),
+        "worktreePath": attach["worktreePath"],
+        "status": "running",
+        "pid": null,
+        "history": TYPE_TO_WAKE,
+        "exitCode": null,
+        "exitSignal": null,
+        "label": "Terminal",
+        "updatedAt": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+    });
+    json!({"type": "snapshot", "snapshot": snapshot})
 }
 
 /// T3 Code connects to the `directEndpoints` of a `ServerConfig` by itself, past the proxy. A
@@ -285,12 +317,28 @@ impl Session {
         }
         // With no Capture there is nothing on screen to click: T3 Code asks by itself.
         let has_capture = self.m.recordings.with(|r| r.capture.is_some());
-        let wake = is_user_action(&request) || has_capture && needs_machine(&request);
+        let (tag, payload) = (tag(&request), &request["payload"]);
+        let asleep = self.m.is_asleep();
+        let spares = asleep && classify::is_unasked(tag, payload);
+        if spares || !classify::may_wait(tag, payload) {
+            self.expect_answer(request["id"].clone());
+        }
+        let reaches = is_user_action(&request) || has_capture && needs_machine(&request);
+        // Bruny's report may trail a pause.
+        let unsure = !asleep && may_be_unasked(&request);
         self.held.push(request);
-        if wake {
-            self.reach_awake();
+        if reaches && !spares {
+            self.reach(if unsure { Reach::Open } else { Reach::Wake });
         }
         Ok(())
+    }
+
+    fn expect_answer(&self, id: Value) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PATIENCE).await;
+            let _ = tx.send(Internal::Overdue(id));
+        });
     }
 
     /// Whether to accept it now and deliver it later. Not past an earlier command that waits, which
@@ -310,7 +358,7 @@ impl Session {
                 self.behind = true;
                 if classify::wakes_when_queued(command) {
                     self.m.gate.ask_wake();
-                    self.reach_awake();
+                    self.reach(Reach::Wake);
                 }
                 let capture = |r: &mut super::cache::Recorded| Some(r.capture.as_ref()?.sequence());
                 let sequence = self.m.recordings.with(capture).unwrap_or_default();
@@ -318,7 +366,7 @@ impl Session {
             }
             Ok(false) => {
                 self.held.push(request);
-                self.reach_awake();
+                self.reach(Reach::Wake);
                 return Ok(());
             }
             Err(e) => {
@@ -346,6 +394,19 @@ impl Session {
         if classify::informs_edits(tag, payload) && self.m.may_be_stale() {
             return None;
         }
+        let asleep = self.m.is_asleep();
+        match tag {
+            "terminal.resize" if asleep => return Some(Some(exit_success(id, Value::Null))),
+            "terminal.write" if asleep && classify::is_focus_report(payload) => {
+                return Some(Some(exit_success(id, Value::Null)));
+            }
+            "terminal.attach" if asleep => {
+                let shown = sleeping_terminal(payload, self.m.clock().now());
+                self.open_parked(id);
+                return Some(Some(chunk(id, vec![shown])));
+            }
+            _ => {}
+        }
         let key = request_key(tag, payload);
         let now = self.m.clock().now();
         let recordings = &self.m.recordings;
@@ -358,7 +419,7 @@ impl Session {
             });
             return Some(Some(match answer {
                 Some(answer) => exit_success(id, answer),
-                None => exit_die(id, "The machine is asleep"),
+                None => exit_die(id, self.why_unanswered()),
             }));
         }
         let items = match tag {
@@ -378,7 +439,8 @@ impl Session {
                 recordings.with(|r| r.cache.stream(&key, now))?
             }
             _ if classify::recorded_unary(tag, payload) => {
-                let any_epoch = classify::serves_last_seen(tag, payload);
+                let any_epoch =
+                    classify::serves_last_seen(tag, payload) || asleep && may_be_unasked(request);
                 let answer = recordings.with(|r| r.cache.unary(&key, any_epoch, now))?;
                 self.behind = true;
                 return Some(Some(exit_success(id, answer)));
@@ -387,6 +449,15 @@ impl Session {
         };
         self.open_parked(id);
         Some((!items.is_empty()).then(|| chunk(id, items)))
+    }
+
+    /// Why a call fails that only the machine can answer and that is not worth reaching it for.
+    fn why_unanswered(&self) -> &'static str {
+        if self.m.is_asleep() {
+            "The machine is asleep"
+        } else {
+            "The machine is not connected"
+        }
     }
 
     /// The chat as captured. `None`: it is not stored in a form this client reads.
@@ -449,21 +520,22 @@ impl Session {
         None
     }
 
-    /// Reaches the T3 server off this socket's loop, waking the machine first if `wake`.
-    fn connect(&mut self, wake: bool) {
+    /// Reaches the T3 server off this socket's loop.
+    fn connect(&mut self, how: Reach) {
         self.reaching = true;
         let (m, target, tx) = (self.m.clone(), self.target.clone(), self.tx.clone());
         tokio::spawn(async move {
-            let _ = tx.send(Internal::Reached(reach(&m, &target, wake).await));
+            let _ = tx.send(Internal::Reached(reach(&m, &target, how).await));
         });
     }
 
-    /// Reaches the machine for a person, once an attempt under way that may not wake it has ended.
-    fn reach_awake(&mut self) {
+    /// Reaches the machine for a request, once an attempt under way that may not go as far has
+    /// ended.
+    fn reach(&mut self, how: Reach) {
         if self.reaching {
-            self.wake_next = true;
+            self.reach_next = self.reach_next.max(Some(how));
         } else {
-            self.connect(true);
+            self.connect(how);
         }
     }
 
@@ -472,7 +544,7 @@ impl Session {
         let gate = &self.m.gate;
         let may_run = !gate.is_resting() && self.m.power_state() == Some(PowerState::Running);
         if gate.is_live() || may_run && self.looked_at.elapsed() >= LOOK_AGAIN {
-            self.connect(false);
+            self.connect(Reach::Look);
         }
     }
 
@@ -490,7 +562,7 @@ impl Session {
         } else if gate.is_live()
             || gate.phase() == ProxyPhase::CachedWhileRunning && !gate.is_resting()
         {
-            self.connect(false);
+            self.connect(Reach::Look);
         }
         Ok(None)
     }
@@ -519,11 +591,14 @@ impl Session {
         match event {
             Internal::Reached(reached) => {
                 self.reaching = false;
-                let wake = std::mem::take(&mut self.wake_next);
+                let next = self.reach_next.take();
                 match reached {
-                    Ok(_) if !self.m.gate.is_live() => self.go_cached(wake).await?,
+                    Ok(_) if !self.m.gate.is_live() => self.go_cached(next).await?,
                     Ok((endpoint, socket)) => return self.go_live(endpoint, *socket).await,
-                    Err(Unreachable::Asleep) => self.go_cached(wake).await?,
+                    Err(Unreachable::Asleep) => {
+                        self.go_cached(next).await?;
+                        self.answer_asleep().await?;
+                    }
                     Err(e) => {
                         tracing::warn!("{}: {e}", self.m.vm_id);
                         self.fail_held_calls(&e.to_string()).await?;
@@ -531,7 +606,7 @@ impl Session {
                         if matches!(e, Unreachable::Failed(_)) && !has_capture {
                             return Ok(Some("machine unreachable"));
                         }
-                        self.go_cached(false).await?;
+                        self.go_cached(None).await?;
                     }
                 }
             }
@@ -545,12 +620,22 @@ impl Session {
                 }
             }
             Internal::UpstreamLost(_) => {}
+            // The attempt under way may still get its answer, whoever started it.
+            Internal::Overdue(id) if self.reaching || self.m.is_within_reach() => {
+                self.expect_answer(id);
+            }
+            Internal::Overdue(id) => {
+                if self.unhold(&id_key(&id)) {
+                    self.behind = true;
+                    self.send(&exit_die(&id, self.why_unanswered())).await?;
+                }
+            }
         }
         Ok(None)
     }
 
     /// The machine was not reached: what waited to see is answered as recorded.
-    async fn go_cached(&mut self, wake: bool) -> Result<()> {
+    async fn go_cached(&mut self, next: Option<Reach>) -> Result<()> {
         let waited = self.phase == Phase::Connecting;
         self.phase = Phase::Cached;
         self.looked_at = Instant::now();
@@ -559,8 +644,23 @@ impl Session {
                 self.on_cached(request).await?;
             }
         }
-        if wake {
-            self.reach_awake();
+        if let Some(how) = next {
+            self.reach(how);
+        }
+        Ok(())
+    }
+
+    /// The machine was found asleep, against what Bruny reported: what may be unasked no longer
+    /// waits for it.
+    async fn answer_asleep(&mut self) -> Result<()> {
+        if self.m.is_asleep() {
+            let (unasked, held) = std::mem::take(&mut self.held)
+                .into_iter()
+                .partition(may_be_unasked);
+            self.held = held;
+            for request in unasked {
+                self.on_cached(request).await?;
+            }
         }
         Ok(())
     }
@@ -720,11 +820,11 @@ impl ProxyMachine {
 async fn reach(
     m: &ProxyMachine,
     target: &str,
-    wake: bool,
+    how: Reach,
 ) -> Result<(TunnelEndpoint, Box<Upstream>), Unreachable> {
     let mut attempt = 1;
     loop {
-        let failed = match m.server(wake).await {
+        let failed = match m.reach(how).await {
             Ok(server) => match server.connect(target).await {
                 Ok(socket) => return Ok((server.endpoint, Box::new(socket))),
                 Err(e) => {

@@ -40,6 +40,10 @@ pub struct Machine {
     power: Mutex<Option<PowerState>>,
     tunnel_open: AtomicBool,
     pub wake_fails: AtomicBool,
+    /// It stopped, which Bruny has not reported yet.
+    pub stopped_unreported: AtomicBool,
+    /// How long a wake takes, in milliseconds.
+    pub wake_takes: AtomicUsize,
     /// Its tunnel breaks.
     pub unreachable: AtomicBool,
     /// Bruny does not answer whether it runs.
@@ -240,7 +244,8 @@ impl Transport for Machine {
             self.note("no answer");
             return Err(no_network().await.into());
         }
-        if *self.power.lock().unwrap() != Some(PowerState::Running) {
+        let stopped = self.stopped_unreported.load(Ordering::SeqCst);
+        if stopped || *self.power.lock().unwrap() != Some(PowerState::Running) {
             return Err(TransportError::NotRunning);
         }
         if self.unreachable.load(Ordering::SeqCst) {
@@ -288,8 +293,10 @@ impl ProxyRuntime for Machine {
         if self.wake_lost.load(Ordering::SeqCst) {
             return Err(no_network().await);
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let takes = self.wake_takes.load(Ordering::SeqCst).max(50);
+        tokio::time::sleep(Duration::from_millis(takes as u64)).await;
         anyhow::ensure!(!self.wake_fails.load(Ordering::SeqCst), "no capacity");
+        self.stopped_unreported.store(false, Ordering::SeqCst);
         self.set_power(PowerState::Running);
         Ok(())
     }
@@ -865,6 +872,306 @@ async fn what_only_the_machine_can_answer_wakes_it_and_then_t3_code_reconnects()
     assert_eq!(proxy.json(chat_2).await, chat("t2"));
     assert_eq!(proxy.vm.wakes(), 1);
     client.assert_closes_to_reconnect().await;
+}
+
+/// What T3 Code asks for on its own, or for a panel left open, as well as for a person.
+fn asked_again() -> Vec<(&'static str, Value)> {
+    vec![
+        ("server.getConfig", json!({})),
+        ("server.getHostResources", json!({})),
+        ("server.getUsageSummary", json!({})),
+        ("device.list", json!({})),
+        ("orchestration.getThreadFamily", family("t1")),
+        (
+            "orchestration.getTurnItem",
+            json!({"threadId": "t1", "itemId": "i"}),
+        ),
+        ("orchestration.getTurnDiff", json!({"threadId": "t1"})),
+        ("orchestration.getFullThreadDiff", json!({"threadId": "t1"})),
+        ("projects.listEntries", json!({"cwd": "/w"})),
+        (
+            "review.getDiffPreview",
+            json!({"cwd": "/w", "file": "a.rs"}),
+        ),
+        ("pullRequests.list", json!({})),
+        ("pullRequests.listStats", json!({})),
+        ("issues.list", json!({})),
+        ("issues.detail", json!({"number": 1})),
+    ]
+}
+
+fn family(thread: &str) -> Value {
+    json!({"threadId": thread, "compactShell": true, "compactIds": true})
+}
+
+fn terminal() -> Value {
+    json!({"threadId": "t1", "terminalId": "term-1", "cwd": "/w"})
+}
+
+/// The text of the running shell that the event shows. T3 Code sends nothing to a terminal before
+/// it was shown one.
+fn shell_shown(event: &Value) -> &str {
+    let event = &event["values"][0];
+    assert_eq!(event["type"], "snapshot", "{event}");
+    let shown = &event["snapshot"];
+    assert_eq!(shown["status"], "running");
+    assert_eq!(
+        (&shown["threadId"], &shown["cwd"]),
+        (&json!("t1"), &json!("/w"))
+    );
+    assert_eq!(shown["terminalId"], "term-1");
+    shown["history"].as_str().unwrap()
+}
+
+impl Proxy {
+    /// Everything in `asked_again` was read, then someone was at work and left.
+    async fn read_then_changed() -> (Self, Client) {
+        let (proxy, mut client) = Self::live().await;
+        for (tag, payload) in asked_again() {
+            client.request(4, tag, payload).await;
+            assert_eq!(client.next().await["exit"]["_tag"], "Success", "{tag}");
+        }
+        client.request(5, "projects.writeFile", json!({})).await;
+        assert_eq!(client.next().await["requestId"], 5);
+        proxy.leave_alone().await;
+        (proxy, client)
+    }
+}
+
+#[tokio::test]
+async fn what_t3_code_asks_for_again_by_itself_never_wakes_a_paused_machine() {
+    let (proxy, _client) = Proxy::read_then_changed().await;
+    proxy.pause().await;
+
+    let mut client = proxy.connect().await;
+    for (tag, payload) in asked_again() {
+        client.request(12, tag, payload).await;
+        assert_eq!(client.next().await["exit"]["value"]["tag"], tag);
+    }
+    // Not seen yet, and never recorded.
+    for (tag, payload) in [
+        ("orchestration.getThreadFamily", family("t2")),
+        ("issues.detail", json!({"number": 2})),
+        ("threadHandoff.options", json!({})),
+        (
+            "server.setTelemetryTier",
+            json!({"tier": "full", "source": "fleet_sync"}),
+        ),
+    ] {
+        client.request(13, tag, payload).await;
+        let failed = client.next().await;
+        let defect = &failed["exit"]["cause"][0]["defect"];
+        assert_eq!(defect, "The machine is asleep", "{tag}");
+    }
+    client.assert_silent().await;
+    assert_eq!(proxy.vm.wakes(), 0);
+}
+
+#[tokio::test]
+async fn a_running_machine_is_asked_again_once_it_may_have_changed() {
+    let mut asked = asked_again();
+    asked.push(("threadHandoff.options", json!({})));
+    let asked = asked.into_iter().map(|(tag, payload)| async move {
+        let (proxy, mut client) = Proxy::read_then_changed().await;
+        let before = proxy.vm.count(tag);
+        client.request(10, tag, payload).await;
+        assert_eq!(client.next().await["exit"]["value"]["tag"], tag);
+        assert_eq!(proxy.vm.count(tag), before + 1, "{tag}");
+        assert_eq!(proxy.vm.count("open tunnel"), 2, "{tag}");
+        assert_eq!(proxy.vm.wakes(), 0, "{tag}");
+    });
+    futures_util::future::join_all(asked).await;
+}
+
+#[tokio::test]
+async fn a_terminal_of_a_paused_machine_says_so_and_typing_wakes_it() {
+    let (proxy, _client) = Proxy::paused().await;
+    let mut client = proxy.connect().await;
+    client.request(10, "terminal.attach", terminal()).await;
+    assert!(shell_shown(&client.next().await).contains("asleep"));
+    client.request(11, "terminal.resize", terminal()).await;
+    let resized = client.next().await;
+    assert_eq!(resized["requestId"], 11);
+    assert_eq!(resized["exit"]["_tag"], "Success");
+    // What a terminal sends as its window loses and gains the focus.
+    for report in ["\u{1b}[O", "\u{1b}[I"] {
+        let mut write = terminal();
+        write["data"] = report.into();
+        client.request(11, "terminal.write", write).await;
+        assert_eq!(client.next().await["exit"]["_tag"], "Success");
+    }
+    client.assert_silent().await;
+    assert_eq!(proxy.vm.wakes(), 0);
+
+    client.request(12, "terminal.write", terminal()).await;
+    let written = client.next().await;
+    assert_eq!(written["exit"]["value"]["tag"], "terminal.write");
+    client.assert_closes_to_reconnect().await;
+    assert_eq!(proxy.vm.wakes(), 1);
+    // The real one takes its place as T3 Code connects again.
+    let mut client = proxy.connect().await;
+    client.request(10, "terminal.attach", terminal()).await;
+    assert_eq!(
+        client.next().await["exit"]["value"]["tag"],
+        "terminal.attach"
+    );
+    assert_eq!(proxy.vm.count("terminal.resize"), 0);
+}
+
+#[tokio::test]
+async fn a_terminal_of_a_running_machine_opens_its_tunnel_again() {
+    let (proxy, _client) = Proxy::torn_down().await;
+    let mut client = proxy.connect().await;
+    client.request(10, "terminal.attach", terminal()).await;
+    assert_eq!(
+        client.next().await["exit"]["value"]["tag"],
+        "terminal.attach"
+    );
+    assert_eq!(proxy.vm.count("open tunnel"), 2);
+    assert_eq!(proxy.vm.wakes(), 0);
+}
+
+#[tokio::test]
+async fn a_machine_that_stopped_unreported_is_not_woken_for_what_nobody_asked() {
+    let (proxy, mut client) = Proxy::read_then_changed().await;
+    proxy.vm.stopped_unreported.store(true, Ordering::SeqCst);
+    client.request(10, "terminal.attach", terminal()).await;
+    client
+        .request(11, "projects.listEntries", json!({"cwd": "/w"}))
+        .await;
+    assert!(shell_shown(&client.next().await).contains("asleep"));
+    let seen = client.next().await;
+    assert_eq!(seen["exit"]["value"]["tag"], "projects.listEntries");
+    client.assert_silent().await;
+    assert_eq!(proxy.vm.wakes(), 0);
+
+    client.request(12, "terminal.write", terminal()).await;
+    let written = client.next().await;
+    assert_eq!(written["exit"]["value"]["tag"], "terminal.write");
+    assert_eq!(proxy.vm.wakes(), 1);
+}
+
+#[tokio::test]
+async fn an_unknown_request_fails_while_the_machine_sleeps_and_streams_go_on_waiting() {
+    let (proxy, mut client) = Proxy::paused().await;
+    for (id, tag) in [
+        (11, "subscribeWorktreeSetup"),
+        (12, "preview.list"),
+        (13, "workflows.counts"),
+        (14, "test.unknown"),
+    ] {
+        client.request(id, tag, json!({})).await;
+    }
+    client.assert_silent().await;
+    let failed = client.next().await;
+    assert_eq!(failed["requestId"], 14);
+    let defect = &failed["exit"]["cause"][0]["defect"];
+    assert_eq!(defect, "The machine is asleep");
+    tokio::time::sleep(A_LOOK).await;
+    client.assert_silent().await;
+    assert_eq!(proxy.vm.wakes(), 0);
+
+    // One that waits as the machine is woken gets its answer from there.
+    client.request(15, "test.unknown", json!({})).await;
+    client.request(16, "projects.writeFile", json!({})).await;
+    for id in [12, 15, 16] {
+        let answer = client.next().await;
+        assert_eq!(answer["requestId"], id);
+        assert_eq!(answer["exit"]["_tag"], "Success", "{id}");
+    }
+    client.assert_closes_to_reconnect().await;
+    assert_eq!(proxy.vm.wakes(), 1);
+}
+
+#[tokio::test]
+async fn an_unknown_request_is_answered_by_a_wake_that_another_request_started() {
+    let (proxy, mut client) = Proxy::paused().await;
+    proxy.vm.wake_takes.store(4000, Ordering::SeqCst);
+    client.request(10, "test.unknown", json!({})).await;
+    client.assert_silent().await;
+    let chat_2 = "/api/orchestration/threads/t2/bounded";
+    let (answer, _) = tokio::join!(client.next(), proxy.json(chat_2));
+    assert_eq!(answer["exit"]["value"]["tag"], "test.unknown");
+    assert_eq!(proxy.vm.wakes(), 1);
+}
+
+#[tokio::test]
+async fn a_running_machine_is_never_called_asleep() {
+    let (proxy, mut client) = Proxy::torn_down().await;
+    // Unknown, and a probe that was never answered.
+    for tag in ["test.unknown", "server.discoverSourceControl"] {
+        client.request(10, tag, json!({})).await;
+        let failed = client.next().await;
+        let defect = &failed["exit"]["cause"][0]["defect"];
+        assert_eq!(defect, "The machine is not connected", "{tag}");
+    }
+    assert_eq!(proxy.vm.count("open tunnel"), 1);
+}
+
+#[tokio::test]
+async fn what_a_person_starts_or_waits_for_wakes_a_paused_machine() {
+    let asked = [
+        ("projects.searchEntries", json!({})),
+        ("git.resolvePullRequest", json!({})),
+        ("issues.create", json!({})),
+        ("issues.list", json!({})),
+        ("threadHandoff.start", json!({})),
+        ("workflows.answer", json!({})),
+        ("mcpApps.callTool", json!({})),
+        ("peerLinks.pairClient", json!({})),
+        ("server.setTelemetryTier", json!({"tier": "off"})),
+        ("device.list", json!({"inspectOnly": true})),
+    ];
+    let asked = asked.map(|(tag, payload)| async move {
+        let (proxy, mut client) = Proxy::paused().await;
+        client.request(10, tag, payload).await;
+        assert_eq!(client.next().await["exit"]["value"]["tag"], tag);
+        assert_eq!(proxy.vm.wakes(), 1, "{tag}");
+    });
+    futures_util::future::join_all(asked).await;
+}
+
+#[tokio::test]
+async fn a_web_page_cannot_use_the_link_of_another_t3_server() {
+    let (proxy, _client) = Proxy::live().await;
+    let url = |path: &str| format!("http://127.0.0.1:{}{path}", proxy.port);
+    let linking = proxy.http.post(url("/oauth/mcp/token")).send().await;
+    let link: Value = linking.unwrap().json().await.unwrap();
+    let token = link["access_token"].as_str().unwrap();
+    proxy.leave_alone().await;
+    proxy.pause().await;
+
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}});
+    let own = format!("http://127.0.0.1:{}", proxy.port);
+    for path in [
+        "/mcp",
+        "/mcp/up/linear",
+        "/oauth/mcp/token",
+        "/oauth/mcp/register",
+    ] {
+        for origin in ["https://evil.com", "null", "t3code://app", &own] {
+            for method in ["POST", "GET", "OPTIONS"] {
+                let request = proxy.http.request(method.parse().unwrap(), url(path));
+                let request = request.bearer_auth(token).header("origin", origin);
+                let refused = request.json(&call).send().await.unwrap();
+                assert_eq!(refused.status(), 403, "{method} {path} {origin}");
+                let allowed = refused.headers().get("access-control-allow-origin");
+                assert_eq!(allowed, None, "{method} {path} {origin}");
+            }
+        }
+    }
+    assert_eq!(proxy.vm.wakes(), 0);
+
+    // T3 Code's own window asks for the rest.
+    let session = proxy.http.get(url("/api/auth/session")).bearer_auth(TOKEN);
+    let session = session.header("origin", "t3code://app").send().await;
+    let session = session.unwrap();
+    assert_eq!(session.status(), 200);
+    assert_eq!(session.headers()["access-control-allow-origin"], "*");
+    // The other server sends no `Origin`.
+    let call = proxy.http.post(url("/mcp")).bearer_auth(token).json(&call);
+    assert_ne!(call.send().await.unwrap().status(), 403);
+    assert_eq!(proxy.vm.wakes(), 1);
 }
 
 /// The proxies, as the pause pipeline is given them.

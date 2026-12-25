@@ -57,6 +57,16 @@ pub struct ProxyMachine {
     stopped: watch::Sender<bool>,
 }
 
+/// How far to go to reach a machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Reach {
+    /// Leaves a Paused machine asleep, and a tunnel closed on purpose closed.
+    Look,
+    /// Opens the tunnel again, but wakes nothing.
+    Open,
+    Wake,
+}
+
 /// Why a request did not get to the machine's T3 server.
 #[derive(Debug)]
 pub enum Unreachable {
@@ -158,6 +168,11 @@ impl ProxyMachine {
     /// agent asked for, a Paused machine is not woken and a tunnel closed on purpose stays closed.
     /// Every message queued for the machine is there before this answers.
     pub async fn server(&self, wake: bool) -> Result<Server, Unreachable> {
+        let reach = if wake { Reach::Wake } else { Reach::Look };
+        self.reach(reach).await
+    }
+
+    pub(super) async fn reach(&self, reach: Reach) -> Result<Server, Unreachable> {
         self.observe_power().await;
         if self.gate.is_live() {
             match self.tunnel().await {
@@ -171,10 +186,11 @@ impl ProxyMachine {
         }
         // T3 Code retries its streams for as long as they are on screen: Bruny need not be asked
         // each time.
-        if !wake && (self.gate.is_resting() || self.is_known_asleep()) {
+        let rests = reach == Reach::Look && self.gate.is_resting();
+        if rests || reach != Reach::Wake && self.is_known_asleep() {
             return Err(Unreachable::Asleep);
         }
-        self.reconnect(wake).await
+        self.reconnect(reach == Reach::Wake).await
     }
 
     /// The tunnel to the machine's T3 server, opened if need be. Never wakes the machine.
@@ -211,7 +227,7 @@ impl ProxyMachine {
             // What may not wake the machine does not wait for a wake either.
             _ = waking.wait_for(|waking| *waking), if !wake => return Err(Unreachable::Asleep),
         };
-        self.reach(wake).await
+        self.reach_alone(wake).await
     }
 
     /// Tries again to deliver the queued messages, waking the machine if one is still owed that.
@@ -221,11 +237,11 @@ impl ProxyMachine {
             return Ok(());
         };
         let wake = self.wake_asked_at().is_some();
-        self.reach(wake).await.map(|_| ())
+        self.reach_alone(wake).await.map(|_| ())
     }
 
     /// `reconnect` for a caller that holds `connecting`.
-    async fn reach(&self, wake: bool) -> Result<Server, Unreachable> {
+    async fn reach_alone(&self, wake: bool) -> Result<Server, Unreachable> {
         if self.gate.is_live() {
             return self.tunnel().await;
         }
@@ -336,6 +352,17 @@ impl ProxyMachine {
     /// Whether Bruny last reported it as anything but running.
     pub(super) fn is_known_asleep(&self) -> bool {
         self.power_state().is_some_and(|p| p != PowerState::Running)
+    }
+
+    /// Whether it does not run, as far as is known. One being woken still counts.
+    pub(super) fn is_asleep(&self) -> bool {
+        let paused = self.phase() == ProxyPhase::CachedWhilePaused;
+        paused || !self.gate.is_live() && (self.is_known_asleep() || *self.waking.borrow())
+    }
+
+    /// Whether it is live or about to be, whoever asked for it.
+    pub(super) fn is_within_reach(&self) -> bool {
+        self.gate.is_live() || self.connecting.try_lock().is_err()
     }
 
     /// Takes in what Bruny reports by now.

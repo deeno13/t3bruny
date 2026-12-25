@@ -2,8 +2,9 @@
 //! something T3 Code sends on its own. Adapted from t3boat (see NOTICE).
 //!
 //! A person's request reaches the machine, waking a Paused one. So does a read that a person waits
-//! for when no recording answers it (`needs_machine`). Everything else is answered as recorded, or
-//! waits for the machine.
+//! for when no recording answers it (`needs_machine`). Everything else is answered as recorded or
+//! waits for the machine, and a call that is in none of these lists soon fails (`may_wait`). What
+//! T3 Code sends on its own in a person's shape wakes no Paused machine (`is_unasked`).
 
 use serde_json::Value;
 
@@ -93,7 +94,79 @@ pub fn needs_machine(tag: &str, payload: &Value) -> bool {
             tag,
             "orchestration.subscribeThread" | "orchestration.subscribeCommandOutput"
         )
+        || AWAITED.contains(&tag)
         || recorded_unary(tag, payload) && !is_side_info(tag, payload)
+}
+
+/// Reads that follow what a person typed or clicked: a search, a pull request to start from, the
+/// choices of a menu. Their answers are not recorded.
+const AWAITED: &[&str] = &[
+    "projects.searchEntries",
+    "projects.searchContents",
+    "git.resolvePullRequest",
+    "orchestration.searchThreads",
+    "orchestration.searchThread",
+    "orchestration.searchThreadStream",
+    "pullRequests.threadComments",
+    "pullRequests.diffFileContents",
+    "pullRequests.reviewerCandidates",
+    "pullRequests.labelCandidates",
+    "issues.comments",
+    "issues.templates",
+    "issues.candidates",
+    "threadHandoff.options",
+];
+
+/// What T3 Code sends on its own in the very shape a person's request has. While the machine runs
+/// it is treated as a person's; a Paused one is not woken for it: answered as last seen, or as
+/// `session` says. A terminal whose drawer was left open is attached to and resized as its chat
+/// opens; the config is asked for again after the connection went quiet, the machine's load every
+/// 15 s; the device panel opens again with its chat, and a card in it asks where it can move to.
+/// The sidebar shows the state of each issue that a chat in it is linked to.
+/// The family of a chat is read as it opens and before it is deleted, and without `compactShell`
+/// before one that someone settled.
+pub fn is_unasked(tag: &str, payload: &Value) -> bool {
+    match tag {
+        "terminal.attach"
+        | "terminal.resize"
+        | "server.getConfig"
+        | "server.getHostResources"
+        | "issues.detail"
+        | "threadHandoff.options" => true,
+        "device.list" => !is_device_list_action(tag, payload),
+        "orchestration.getThreadFamily" => payload["compactShell"] == true,
+        _ => false,
+    }
+}
+
+/// Whether a `terminal.write` only tells the program in it that its window gained or lost the
+/// focus, which nobody typed.
+pub fn is_focus_report(payload: &Value) -> bool {
+    matches!(payload["data"].as_str(), Some("\x1b[I" | "\x1b[O"))
+}
+
+/// What a panel or page left open shows when it opens again. A Paused machine's is served as last
+/// seen, and with nothing recorded wakes it: a person may wait for it.
+pub fn fills_a_panel(tag: &str) -> bool {
+    matches!(
+        tag,
+        "orchestration.getTurnItem"
+            | "orchestration.getTurnDiff"
+            | "orchestration.getFullThreadDiff"
+            | "projects.listEntries"
+            | "review.getDiffPreview"
+            | "pullRequests.list"
+            | "pullRequests.listStats"
+            | "issues.list"
+            | "server.getUsageSummary"
+    )
+}
+
+/// Whether a request that no recording answers may wait for as long as the machine sleeps: a
+/// stream, side information, and what reaches for the machine. T3 Code would wait without end for
+/// anything else.
+pub fn may_wait(tag: &str, payload: &Value) -> bool {
+    is_subscription(tag) || is_side_info(tag, payload) || needs_machine(tag, payload)
 }
 
 pub enum Recording {
@@ -144,9 +217,11 @@ pub fn is_connection_stream(tag: &str) -> bool {
     )
 }
 
-/// `device.list` that retries a device host or updates its tooling: an action, not a read.
+/// `device.list` that retries a device host, checks the versions of its tooling or updates it: an
+/// action, not a read.
 fn is_device_list_action(tag: &str, payload: &Value) -> bool {
-    tag == "device.list" && (!payload["retryHostId"].is_null() || !payload["updateTool"].is_null())
+    let asked = ["retryHostId", "inspectOnly", "updateTool"];
+    tag == "device.list" && asked.iter().any(|key| !payload[key].is_null())
 }
 
 /// Unary reads whose last answer stays true while nothing changes on the machine, and the
@@ -186,6 +261,8 @@ pub fn recorded_unary(tag: &str, payload: &Value) -> bool {
                     | "pullRequests.detail"
                     | "pullRequests.checks"
                     | "pullRequests.routing"
+                    | "issues.list"
+                    | "issues.detail"
                     | "sourceControl.lookupRepository"
                     | "device.list"
             ))
@@ -289,6 +366,28 @@ pub fn is_user_action(tag: &str, payload: &Value) -> bool {
         "projects.ensureScratch",
         "projects.createNew",
         "projects.createFromThread",
+        "threads.moveWorkspace",
+        "threadHandoff.start",
+        "threadHandoff.cancel",
+        "threadHandoff.adopt",
+        "workflows.answer",
+        "workflows.resume",
+        "workflows.cancel",
+        "workflows.saveDefinition",
+        "workflows.deleteDefinition",
+        "workspace.addTaskFolderRepository",
+        "workspace.approveLayoutCommands",
+        "issues.create",
+        "issues.comment",
+        "issues.update",
+        "issues.setState",
+        "issues.react",
+        "issueTrackers.connect",
+        "issueTrackers.bindProject",
+        "agentSessions.import",
+        "homeWidgets.applyEdits",
+        "homeWidgets.delete",
+        "mcpApps.callTool",
         "shell.openInEditor",
         "assets.persistChatAttachments",
         "attachments.createUploadUrl",
@@ -327,9 +426,16 @@ pub fn is_user_action(tag: &str, payload: &Value) -> bool {
         "peerLinks.link",
         "peerLinks.unlink",
         "peerLinks.answerRequest",
+        "peerLinks.pairLink",
+        "peerLinks.pairClient",
         "guestShare.create",
         "cloud.installRelayClient",
         "secrets.answerRequest",
+        "secrets.storePasted",
+        "agentFeedback.answerRequest",
+        "mcpGateway.signIn.start",
+        "mcpGateway.signIn.complete",
+        "mcpGateway.signOut",
     ];
     let passive = matches!(
         tag,
@@ -338,7 +444,10 @@ pub fn is_user_action(tag: &str, payload: &Value) -> bool {
         || is_void_signal(tag)
         || tag.contains(".list")
         || tag.contains(".get");
+    // T3 Code also brings all machines to one tier by itself.
+    let sets_tier = tag == "server.setTelemetryTier" && payload["source"] != "fleet_sync";
     is_device_list_action(tag, payload)
+        || sets_tier
         || !passive
             && (ACTIONS.contains(&tag)
                 || PREFIXES.iter().any(|p| tag.starts_with(p))
@@ -369,7 +478,10 @@ fn is_pull_request_write(tag: &str) -> bool {
 pub fn is_subscription(tag: &str) -> bool {
     tag.starts_with("subscribe")
         || tag.contains(".subscribe")
-        || matches!(tag, "terminal.observe" | "terminal.attach")
+        || matches!(
+            tag,
+            "terminal.observe" | "terminal.attach" | "workflows.counts"
+        )
 }
 
 #[cfg(test)]
@@ -642,8 +754,12 @@ mod tests {
             assert!(!is_user_action(tag, &json!({})), "{tag}");
         }
         assert!(recorded_unary("device.list", &json!({})));
-        // A retry of a device host or a tool update: done now, never replayed.
-        for payload in [json!({"retryHostId": "h"}), json!({"updateTool": "xcode"})] {
+        // A retry of a device host, a look at its tools or their update: done now, never replayed.
+        for payload in [
+            json!({"retryHostId": "h"}),
+            json!({"inspectOnly": true}),
+            json!({"updateTool": "xcode"}),
+        ] {
             assert!(
                 is_user_action("device.list", &payload) && !recorded_unary("device.list", &payload),
                 "{payload}"
