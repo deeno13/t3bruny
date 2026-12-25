@@ -1,8 +1,9 @@
 # Self-Hosted CI Runners
 
-`t3bruny` runs GitHub Actions on two self-hosted runners to avoid GitHub-hosted minute limits:
+`t3bruny` runs GitHub Actions on three self-hosted runners to avoid GitHub-hosted minute limits:
 
-- **Agent37 Linux runner (`[self-hosted, linux, x64, agent37]`)**: Runs the `frontend` job (and has Rust 1.98 + Tauri Linux libs pre-installed if needed). Configured with `auto_sleep: true` (`idle_timeout_seconds: 900`) and woken on demand by a GitHub `workflow_job` webhook pointing at its Agent37 public port (`8080`).
+- **Agent37 Linux runner (`[self-hosted, linux, x64, agent37]`)**: Shares the `frontend` job with the PC runner (and has Rust 1.98 + Tauri Linux libs pre-installed if needed). Configured with `auto_sleep: true` (`idle_timeout_seconds: 900`) and woken on demand by a GitHub `workflow_job` webhook pointing at its Agent37 public port (`8080`).
+- **Windows PC runner (`[self-hosted, linux, x64, local-pc]`)**: Shares the `frontend` job; whichever Linux runner is free takes it. It's a systemd service in WSL Ubuntu, with Node and Bun at the versions in the `Dockerfile`. It runs as its own `gha-t3bruny` user and can't reach home folders or Windows drives. It has no Rust or Tauri libraries, so a Linux job that needs them must ask for `agent37`.
 - **Local macOS runner (`[self-hosted, macOS, ARM64]`)**: Runs the `rust` job and builds releases natively on Apple Silicon via `~/actions-runner` (`svc.sh` LaunchAgent).
 
 ## Rebuilding the Agent37 Template
