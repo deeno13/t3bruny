@@ -139,7 +139,8 @@ function PortLinks({ machine }: { machine: Machine }) {
   const handleOpen = async (link: PortLink) => {
     setError(null);
     try {
-      await bridge.openUrl(link.url);
+      // Bruny leaves out the slash after the host, which the app's URL permission requires.
+      await bridge.openUrl(new URL(link.url).href);
     } catch (reason) {
       setError(redactToken(String(reason)));
     }

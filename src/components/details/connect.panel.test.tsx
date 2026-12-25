@@ -77,7 +77,7 @@ describe("T3 Connect panel", () => {
   it("shows pending approval URL and supports cancellation", async () => {
     const bridge = managed();
     const cancel = vi.spyOn(bridge, "cancelSignIn");
-    const openUrl = vi.spyOn(bridge, "openUrl");
+    const openPage = vi.spyOn(bridge, "openApprovalPage");
     let resolveEnable!: (value: ConnectStatus) => void;
     bridge.enableT3Connect = () =>
       new Promise<ConnectStatus>((resolve) => {
@@ -113,13 +113,18 @@ describe("T3 Connect panel", () => {
       login: {
         kind: "t3Connect",
         step: "browser",
-        approvalUrl: "https://t3.codes/connect/approve?code=ABCD",
+        approvalUrl: "https://accounts.t3.codes/device?user_code=ABCD",
       },
     });
 
     const openLink = await screen.findByRole("button", { name: "Open approval page" });
     await userEvent.click(openLink);
-    expect(openUrl).toHaveBeenCalledWith("https://t3.codes/connect/approve?code=ABCD");
+    expect(openPage).toHaveBeenCalledWith("vm-calm-otter");
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    openPage.mockRejectedValueOnce("could not launch open");
+    await userEvent.click(openLink);
+    expect((await screen.findByRole("alert")).textContent).toBe("could not launch open");
 
     const cancelBtn = screen.getByRole("button", { name: "Cancel" });
     await userEvent.click(cancelBtn);

@@ -1,7 +1,9 @@
 use crate::support::{KEY, MockBruny, page, vm};
 use serde_json::json;
 use std::time::Duration;
-use t3bruny_lib::bruny::{AuthSource, BrunyApiError, BrunyRestClient, Credentials, PowerState};
+use t3bruny_lib::bruny::{
+    AuthSource, BrunyApiError, BrunyRestClient, Credentials, PowerState, VmAction,
+};
 
 #[tokio::test]
 async fn lists_every_page_of_vms() {
@@ -167,4 +169,27 @@ async fn parses_vm_metrics_across_response_shapes() {
     assert_eq!(m3.ram[0].value.round(), 32.0);
     assert_eq!(m3.disk[0].value.round(), 19.0);
     assert!(m3.disk[0].timestamp.is_some());
+}
+
+#[tokio::test]
+async fn ids_cannot_change_which_request_is_sent() {
+    let bruny = MockBruny::start().await;
+    let client = bruny.client();
+    let id = "../keys?all=1#";
+    let _ = client.vm_action(id, VmAction::Pause).await;
+    let _ = client.operation(id).await;
+    let _ = client.vm(id).await;
+    let _ = client.set_locked(id, false).await;
+    let _ = client.delete_vm(id).await;
+    let id = "..%2Fkeys%3Fall%3D1%23";
+    assert_eq!(
+        bruny.requests(),
+        [
+            format!("POST /v1/vms/{id}/actions"),
+            format!("GET /v1/operations/{id}?wait=20"),
+            format!("GET /v1/vms/{id}"),
+            format!("PATCH /v1/vms/{id}"),
+            format!("DELETE /v1/vms/{id}"),
+        ]
+    );
 }

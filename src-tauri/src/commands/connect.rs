@@ -31,6 +31,11 @@ pub async fn start_agent_sign_in(
 }
 
 #[tauri::command]
+pub async fn open_approval_page(app: State<'_, Arc<App>>, vm_id: String) -> Reply {
+    app.open_approval_page(&vm_id).await.map_err(text)
+}
+
+#[tauri::command]
 pub fn cancel_sign_in(app: State<'_, Arc<App>>, vm_id: String) -> Reply {
     app.cancel_sign_in(&vm_id);
     Ok(())

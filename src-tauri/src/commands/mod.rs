@@ -67,6 +67,7 @@ pub fn handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + 'static {
         connect::enable_t3_connect,
         connect::disable_t3_connect,
         connect::start_agent_sign_in,
+        connect::open_approval_page,
         connect::cancel_sign_in,
         launchers::detect_launchers,
         launchers::launch_bruny_desktop,

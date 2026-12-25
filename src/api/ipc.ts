@@ -57,6 +57,7 @@ export const ipc: Bridge = {
   enableT3Connect: (vmId) => invoke("enable_t3_connect", { vmId }),
   disableT3Connect: (vmId) => invoke("disable_t3_connect", { vmId }),
   startAgentSignIn: (vmId, provider) => invoke("start_agent_sign_in", { vmId, provider }),
+  openApprovalPage: (vmId) => invoke("open_approval_page", { vmId }),
   cancelSignIn: (vmId) => invoke("cancel_sign_in", { vmId }),
   inspectLocalProject: (localPath) => invoke("inspect_local_project", { localPath }),
   addProject: (vmId, localPath, includeEnvFiles) =>

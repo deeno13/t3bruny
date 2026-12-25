@@ -257,6 +257,29 @@ fn kind_label(kind: LoginKind) -> &'static str {
     }
 }
 
+/// The hosts that a login sends the browser to.
+fn approval_hosts(kind: LoginKind) -> &'static [&'static str] {
+    match kind {
+        // The device page of T3's Clerk, `clerk.t3.codes`.
+        LoginKind::T3Connect => &["accounts.t3.codes"],
+        // Of a Claude account, and of a Console one.
+        LoginKind::Claude => &["claude.com", "platform.claude.com"],
+        LoginKind::Codex => &["auth.openai.com"],
+    }
+}
+
+/// Refuses any page but the login's own: a compromised Machine could print another one.
+pub(super) fn check_approval_url(kind: LoginKind, url: &str) -> Result<String> {
+    let url = Url::parse(url)?;
+    let host = url.host_str().unwrap_or_default();
+    ensure!(
+        url.scheme() == "https" && approval_hosts(kind).contains(&host),
+        "the {} login asked to open an unexpected page, on {host}, which was refused",
+        kind_label(kind)
+    );
+    Ok(url.into())
+}
+
 /// Ensures the active login slot is always released on return, error, or future drop.
 struct LoginGuard<'a> {
     app: &'a App,
@@ -645,6 +668,7 @@ impl App {
             .await
             .map_err(|_| anyhow!("T3 Connect did not reach its sign-in"))?;
         if let Some(url) = url {
+            let url = check_approval_url(LoginKind::T3Connect, &url)?;
             self.open_approval_url(vm_id, &url).await;
         }
         tokio::time::timeout(SIGN_IN_TIMEOUT, child.wait())
@@ -658,6 +682,16 @@ impl App {
         if let Err(e) = self.launchers.runner().open_url(url).await {
             tracing::warn!("could not open sign-in URL for {vm_id}: {e}");
         }
+    }
+
+    /// Opens the page of the sign-in that is waiting for approval again.
+    pub async fn open_approval_page(&self, vm_id: &str) -> Result<()> {
+        let url = self
+            .connect
+            .login_view(vm_id)
+            .and_then(|login| login.approval_url)
+            .context("no sign-in is waiting for approval")?;
+        Ok(self.launchers.runner().open_url(&url).await?)
     }
 
     /// Does nothing until the Machine is linked, because T3 refuses preferences before that.
@@ -889,8 +923,8 @@ mod tests {
     #[test]
     fn extracts_urls_from_terminal_output() {
         assert_eq!(
-            extract_url("Open https://t3.codes/connect/approve?code=ABCD-1234."),
-            Some("https://t3.codes/connect/approve?code=ABCD-1234".into())
+            extract_url("Open https://accounts.t3.codes/device?user_code=ABCD-1234."),
+            Some("https://accounts.t3.codes/device?user_code=ABCD-1234".into())
         );
         assert_eq!(
             extract_url("\x1b[32mhttps://claude.com/cai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A43327%2Fcallback\x1b[0m"),

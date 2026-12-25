@@ -8,12 +8,12 @@
 
 use super::{
     Cancelled, ConnectStatus, LoginGuard, LoginKind, LoginStep, ManagedChild, cancellable,
-    next_login_session_id, next_url, stop_remote_login,
+    check_approval_url, next_login_session_id, next_url, stop_remote_login,
 };
 use crate::app::App;
 use crate::bruny::{BrunyCli, Vm};
 use crate::process;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -127,13 +127,14 @@ pub fn parse_detection_output(output: &str) -> Vec<AgentLoginStatus> {
 }
 
 /// Extracts the local callback port from a `redirect_uri=http://localhost:<port>/...`
-/// (or `127.0.0.1`) query parameter.
+/// (or `127.0.0.1`) query parameter. Ports below 1024 are never a login's own.
 pub fn callback_port(url: &str) -> Option<u16> {
     let url = Url::parse(url).ok()?;
     let redirect = url.query_pairs().find(|(k, _)| k == "redirect_uri")?.1;
     let redirect = Url::parse(&redirect).ok()?;
-    matches!(redirect.host_str()?, "localhost" | "127.0.0.1").then_some(())?;
-    redirect.port()
+    let local = matches!(redirect.host_str()?, "localhost" | "127.0.0.1");
+    (local && redirect.scheme() == "http").then_some(())?;
+    redirect.port().filter(|port| *port >= 1024)
 }
 
 /// Builds the remote bash script that launches the provider's CLI OAuth login with a
@@ -286,8 +287,15 @@ impl App {
                     .with_context(|| format!("the {name} login failed"))?;
                 bail!("the {name} login ended without a sign-in page");
             };
+            let url = check_approval_url(provider.login_kind(), &url)?;
             let port = callback_port(&url)
                 .ok_or_else(|| anyhow!("the {name} login has no local callback port"))?;
+            // It would pass for the forward and receive the login's callback.
+            ensure!(
+                TcpStream::connect(("localhost", port)).await.is_err(),
+                "port {port}, which the {name} login needs, is already in use on this computer; \
+                 finish or cancel any other {name} sign-in, then try again"
+            );
 
             // Forward host 127.0.0.1:<port> -> VM 127.0.0.1:<port> with hardened SSH flags.
             let forward_cmd = self.transport.forward_command(&cli, &vm, port, port);
@@ -368,6 +376,16 @@ mod tests {
         assert_eq!(callback_port(codex), Some(1455));
         assert_eq!(callback_port(manual), None);
         assert_eq!(callback_port("not-a-url"), None);
+        for refused in [
+            "https://localhost:43327/callback",
+            "http://localhost:631/callback",
+            "http://localhost/callback",
+            "http://192.168.1.2:43327/callback",
+        ] {
+            let redirect = urlencoding::encode(refused);
+            let url = format!("https://claude.com/cai/oauth/authorize?redirect_uri={redirect}");
+            assert_eq!(callback_port(&url), None, "{refused}");
+        }
     }
 
     #[test]

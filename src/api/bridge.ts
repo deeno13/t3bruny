@@ -87,6 +87,8 @@ export interface Bridge {
   enableT3Connect(vmId: string): Promise<ConnectStatus>;
   disableT3Connect(vmId: string): Promise<ConnectStatus>;
   startAgentSignIn(vmId: string, provider: AgentProvider): Promise<ConnectStatus>;
+  /** Opens the page of the sign-in that is waiting for approval again. */
+  openApprovalPage(vmId: string): Promise<void>;
   cancelSignIn(vmId: string): Promise<void>;
   inspectLocalProject(localPath: string): Promise<LocalProject>;
   addProject(vmId: string, localPath: string, includeEnvFiles: boolean): Promise<AddProjectResult>;

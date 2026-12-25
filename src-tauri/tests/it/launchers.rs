@@ -1,4 +1,4 @@
-use crate::support::{KEY, MockBruny, fake_executable, vm};
+use crate::support::{KEY, MockBruny, fake_executable, until, vm};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::json;
@@ -11,7 +11,8 @@ use t3bruny_lib::clock::Clock;
 use t3bruny_lib::contracts::NoPoolLeaseGuard;
 use t3bruny_lib::launchers::{
     Ide, LaunchSpec, LauncherCommandError, LauncherError, LauncherProbe, LauncherRunner,
-    applescript_quote, attach_shell_command, shell_single_quote, terminal_launch_spec,
+    SystemLauncherRunner, applescript_quote, attach_shell_command, shell_single_quote,
+    terminal_launch_spec,
 };
 use t3bruny_lib::paths::AppPaths;
 use t3bruny_lib::store::PreferredTerminal;
@@ -425,4 +426,48 @@ async fn ide_launch_gates_ssh_config_behind_persisted_consent_and_resumes_first(
         h.runner.spawns()[1].args,
         vec!["--new-window", "--remote", "ssh-remote+calm-otter"]
     );
+}
+
+/// Real `open` and `osascript`, asked for things that show nothing on screen.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_failed_open_or_osascript_is_reported() {
+    let url = "t3bruny-unclaimed-scheme://pair?token=secret-1";
+    let error = SystemLauncherRunner.open_url(url).await.unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("kLSApplicationNotFoundErr"), "{error}");
+    assert!(!error.contains("secret-1"), "{error}");
+
+    let script = |script: &str| LaunchSpec {
+        program: "osascript".into(),
+        args: vec!["-e".into(), script.into()],
+    };
+    let refused = script("error \"Not authorized to send Apple events\" number -1743");
+    let error = SystemLauncherRunner.spawn(refused).await.unwrap_err();
+    assert!(error.to_string().contains("Not authorized"), "{error}");
+    SystemLauncherRunner.spawn(script("return")).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_terminal_that_stays_open_is_not_waited_for_and_leaves_no_zombie() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pid_file, quit) = (dir.path().join("pid"), dir.path().join("quit"));
+    let script = format!(
+        "echo $$ > '{}'; while [ ! -e '{}' ]; do sleep 0.05; done",
+        pid_file.display(),
+        quit.display()
+    );
+    let terminal = LaunchSpec {
+        program: fake_executable(&dir.path().join("ghostty"), &script),
+        args: vec![],
+    };
+    SystemLauncherRunner.spawn(terminal).await.unwrap();
+    let pid = || std::fs::read_to_string(&pid_file).ok()?.trim().parse().ok();
+    until("the terminal to start", || pid().is_some()).await;
+    let pid: i32 = pid().unwrap();
+    // SAFETY: signal 0 only checks that the process is there, which a zombie still is.
+    let is_there = || unsafe { libc::kill(pid, 0) == 0 };
+    assert!(is_there());
+    std::fs::write(&quit, "").unwrap();
+    until("the terminal to be reaped", || !is_there()).await;
 }

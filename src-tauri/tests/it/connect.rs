@@ -319,7 +319,7 @@ fn write_capture(app: &App) {
 #[tokio::test]
 async fn enabling_and_disabling_t3_connect_updates_staleness_and_preferences() {
     let (mock_t3_port, mock_t3) = start_mock_t3().await;
-    let approval = "https://t3.codes/connect/approve?code=ABCD-1234";
+    let approval = "https://accounts.t3.codes/device?user_code=ABCD-1234";
     let cli_script = format!(
         r#"case "$*" in
   *"connect login --headless"*)
@@ -426,7 +426,7 @@ esac"#
 
 #[tokio::test]
 async fn failed_enable_keeps_connect_enabled_fail_safe_unless_t3_confirms_off() {
-    let approval = "https://t3.codes/connect/approve?code=PARTIAL-1";
+    let approval = "https://accounts.t3.codes/device?user_code=PARTIAL-1";
     // Case 1: `t3 up --connect` fails (e.g., reachability check) while status does NOT confirm off.
     let cli_fail_unknown = format!(
         r#"case "$*" in
@@ -494,7 +494,7 @@ async fn enabling_at_the_tunnel_limit_says_so_and_can_be_turned_off() {
     // `t3 up` waits for the tunnel in vain, then fails with Connect left on.
     let cli_script = r#"case "$*" in
   *"connect login --headless"*)
-    echo "Approve here: https://t3.codes/connect/approve?code=LIMIT-1"
+    echo "Approve here: https://accounts.t3.codes/device?user_code=LIMIT-1"
     ;;
   *"up --connect --headless --yes"*)
     exit 1
@@ -529,7 +529,7 @@ fn unreachable_at_first_cli_script(status_file: &Path) -> String {
     format!(
         r#"case "$*" in
   *"connect login --headless"*)
-    echo "Approve here: https://t3.codes/connect/approve?code=SLOW-1"
+    echo "Approve here: https://accounts.t3.codes/device?user_code=SLOW-1"
     ;;
   *"up --connect --headless --yes"*)
     exit 1
@@ -648,7 +648,7 @@ async fn cancelling_in_flight_t3_connect_login_terminates_child_and_resets_state
     ;;
   *)
     echo "$$" > "{}"
-    echo "https://t3.codes/connect/approve?code=WAIT-9999"
+    echo "https://accounts.t3.codes/device?user_code=WAIT-9999"
     exec sleep 60
     ;;
 esac"#,
@@ -661,7 +661,8 @@ esac"#,
     until("browser step", || {
         rig.last_connect_event().is_some_and(|v| {
             v["login"]["step"] == "browser"
-                && v["login"]["approvalUrl"] == "https://t3.codes/connect/approve?code=WAIT-9999"
+                && v["login"]["approvalUrl"]
+                    == "https://accounts.t3.codes/device?user_code=WAIT-9999"
         })
     })
     .await;
@@ -880,4 +881,91 @@ esac"#,
     assert!(!status.agents[1].needs_sign_in);
     let ssh_pid = wait_for_pid_file(&ssh_pid_file);
     until("ssh forward closed after login", || !is_running(ssh_pid)).await;
+}
+
+/// Starts T3 Connect's sign-in, or `provider`'s, on a Machine whose login prints `url`, and returns how it failed.
+async fn refused_sign_in(provider: Option<AgentProvider>, url: &str) -> String {
+    let cli_script = format!(
+        r#"case "$*" in
+  *check_claude*) printf 't3bruny:claude=none\nt3bruny:codex=none\n' ;;
+  *touch*/stopped*) exit 0 ;;
+  *) echo '{url}'; exec sleep 60 ;;
+esac"#
+    );
+    let rig = Rig::new("running", &cli_script, "exit 1").await;
+    let sign_in = async {
+        match provider {
+            Some(provider) => rig.app.start_agent_sign_in(VM, provider).await,
+            None => rig.app.enable_t3_connect(VM).await,
+        }
+    };
+    let error = tokio::time::timeout(Duration::from_secs(10), sign_in)
+        .await
+        .unwrap_or_else(|_| panic!("{url} was not refused"))
+        .unwrap_err();
+    assert_eq!(*rig.opened.0.lock().unwrap(), [] as [String; 0], "{url}");
+    assert!(rig.ssh_argv().is_empty(), "no forward for {url}");
+    assert!(
+        rig.cli_calls().iter().any(|c| c.contains("$d/stopped")),
+        "the login on the Machine is stopped"
+    );
+    format!("{error:#}")
+}
+
+#[tokio::test]
+async fn a_machine_cannot_open_a_page_that_is_not_the_logins() {
+    use AgentProvider::{Claude, Codex};
+    let callback = "redirect_uri=http%3A%2F%2Flocalhost%3A43327%2Fcallback";
+    for (provider, page) in [
+        (None, "https://accounts.t3.codes.evil.example/device"),
+        (None, "http://accounts.t3.codes/device"),
+        (None, "https://claude.com/cai/oauth/authorize"),
+        (Some(Claude), "https://claude.com@evil.example/authorize"),
+        (Some(Claude), "https://auth.openai.com/oauth/authorize"),
+        (Some(Codex), "https://evil.example/oauth/authorize"),
+        (Some(Codex), "http://auth.openai.com/oauth/authorize"),
+    ] {
+        let error = refused_sign_in(provider, &format!("{page}?{callback}")).await;
+        assert!(error.contains("unexpected page"), "{page}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn a_callback_port_in_use_is_not_taken_for_the_forward() {
+    // Another sign-in, or any other program.
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = other.local_addr().unwrap().port();
+    let url = format!(
+        "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fauth%2Fcallback"
+    );
+    let error = refused_sign_in(Some(AgentProvider::Codex), &url).await;
+    assert!(error.contains(&format!("port {port}")), "{error}");
+    assert!(error.contains("already in use"), "{error}");
+}
+
+#[tokio::test]
+async fn the_approval_page_can_be_opened_again_while_it_is_awaited() {
+    let page = "https://accounts.t3.codes/device?user_code=AGAIN-1";
+    let cli_script = format!(
+        r#"case "$*" in
+  *touch*/stopped*) exit 0 ;;
+  *) echo "{page}"; exec sleep 60 ;;
+esac"#
+    );
+    let rig = Rig::new("running", &cli_script, "exit 0").await;
+    assert!(rig.app.open_approval_page(VM).await.is_err());
+
+    let app = rig.app.clone();
+    let task = tokio::spawn(async move { app.enable_t3_connect(VM).await });
+    until("the page to open", || {
+        rig.opened.0.lock().unwrap().len() == 1
+    })
+    .await;
+    rig.app.open_approval_page(VM).await.unwrap();
+    assert_eq!(*rig.opened.0.lock().unwrap(), [page, page]);
+
+    rig.app.cancel_sign_in(VM);
+    task.await.unwrap().unwrap_err();
+    assert!(rig.app.open_approval_page(VM).await.is_err());
+    assert_eq!(rig.opened.0.lock().unwrap().len(), 2);
 }

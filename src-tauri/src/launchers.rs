@@ -5,7 +5,7 @@
 
 use crate::app::App;
 use crate::bruny::{BrunyCli, BrunyRestClient, PowerState, Vm};
-use crate::process;
+use crate::process::{self, ProcessError};
 use crate::store::PreferredTerminal;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -18,6 +18,8 @@ use std::time::Duration;
 use thiserror::Error;
 
 const SSH_CONFIG_TIMEOUT: Duration = Duration::from_secs(60);
+/// Long enough to answer macOS when it asks whether t3bruny may control the terminal.
+const HAND_OVER_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -271,24 +273,32 @@ pub struct SystemLauncherRunner;
 #[async_trait]
 impl LauncherRunner for SystemLauncherRunner {
     async fn spawn(&self, spec: LaunchSpec) -> Result<(), LauncherError> {
-        let mut cmd = std::process::Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        cmd.spawn().map(|_| ()).map_err(|e| {
+        let failed = |e: ProcessError| {
             LauncherError::Other(format!("could not launch {}: {e}", spec.program.display()))
-        })
+        };
+        let mut cmd = process::command(&spec.program);
+        cmd.args(&spec.args);
+        // These end once another app has taken over, and say whether one did.
+        let hands_over = ["open", "osascript"].map(Path::new);
+        if cfg!(target_os = "macos") && hands_over.contains(&spec.program.as_path()) {
+            let done = process::run(cmd, "", HAND_OVER_TIMEOUT).await;
+            return done.map(drop).map_err(failed);
+        }
+        // A terminal or editor may stay open, even after t3bruny quits.
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false);
+        let mut child = cmd.spawn().map_err(|e| failed(e.into()))?;
+        // Not left as a zombie when it ends.
+        tokio::spawn(async move { child.wait().await });
+        Ok(())
     }
 
     async fn open_url(&self, url: &str) -> Result<(), LauncherError> {
-        let spec = open_url_spec(url);
-        self.spawn(spec).await
+        // `open` repeats the link, which may hold a pairing token.
+        self.spawn(open_url_spec(url))
+            .await
+            .map_err(|e| LauncherError::Other(e.to_string().replace(url, "the link")))
     }
 }
 

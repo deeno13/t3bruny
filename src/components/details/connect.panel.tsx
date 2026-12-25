@@ -81,6 +81,11 @@ function ConnectPanel({ machine }: { machine: Machine }) {
     );
   };
 
+  const openApprovalPage = () => {
+    setError(null);
+    void bridge.openApprovalPage(machine.id).catch((reason) => setError(String(reason)));
+  };
+
   const cancel = () => {
     void bridge.cancelSignIn(machine.id).catch((reason) => setError(String(reason)));
   };
@@ -111,7 +116,7 @@ function ConnectPanel({ machine }: { machine: Machine }) {
               <button
                 type="button"
                 className="link"
-                onClick={() => void bridge.openUrl(login.approvalUrl!)}
+                onClick={openApprovalPage}
               >
                 Open approval page
               </button>

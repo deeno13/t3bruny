@@ -6,6 +6,7 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
+use urlencoding::encode;
 
 /// How a create, pause, resume or delete is going.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -48,7 +49,7 @@ impl BrunyRestClient {
             VmAction::Resume => "resume",
         };
         let request = self
-            .request(Method::POST, &format!("vms/{vm_id}/actions"))
+            .request(Method::POST, &format!("vms/{}/actions", encode(vm_id)))
             .json(&json!({ "action": action }));
         let mut answer: Value = self.send(request).await?;
         // Bruny answers `{"vm", "operation"}`; a bare operation is understood too.
@@ -65,25 +66,25 @@ impl BrunyRestClient {
 
     /// Bruny holds the answer until the operation finishes, 20 seconds at most.
     pub async fn operation(&self, id: &str) -> Result<Operation, BrunyApiError> {
-        let request = self.request(Method::GET, &format!("operations/{id}?wait=20"));
+        let request = self.request(Method::GET, &format!("operations/{}?wait=20", encode(id)));
         self.send(request).await
     }
 
     pub async fn vm(&self, vm_id: &str) -> Result<Vm, BrunyApiError> {
-        self.send(self.request(Method::GET, &format!("vms/{vm_id}")))
+        self.send(self.request(Method::GET, &format!("vms/{}", encode(vm_id))))
             .await
     }
 
     pub async fn set_locked(&self, vm_id: &str, locked: bool) -> Result<(), BrunyApiError> {
         let request = self
-            .request(Method::PATCH, &format!("vms/{vm_id}"))
+            .request(Method::PATCH, &format!("vms/{}", encode(vm_id)))
             .json(&json!({ "locked": locked }));
         self.send::<IgnoredAny>(request).await.map(drop)
     }
 
     /// A machine that is already gone counts as deleted.
     pub async fn delete_vm(&self, vm_id: &str) -> Result<(), BrunyApiError> {
-        let request = self.request(Method::DELETE, &format!("vms/{vm_id}"));
+        let request = self.request(Method::DELETE, &format!("vms/{}", encode(vm_id)));
         match self.send::<IgnoredAny>(request).await {
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => Ok(()),
             answer => answer.map(drop),

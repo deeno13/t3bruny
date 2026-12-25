@@ -1,6 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import capability from "../../../src-tauri/capabilities/default.json";
 import { BridgeProvider } from "../../api/bridge";
 import { createMockBridge, mockMachine } from "../../api/mock";
 import type { PortLink } from "../../types";
@@ -26,7 +27,40 @@ function renderPanel(bridge = createMockBridge(), machine = mockMachine({ name: 
   );
 }
 
+/** As Tauri's opener does: the whole URL against each glob pattern, where `*` also matches `/`. */
+function mayOpen(url: string) {
+  const opener = capability.permissions.find((p) => typeof p === "object");
+  return opener!.allow.some(({ url: pattern }) => {
+    const literals = pattern.split("*").map((part) => part.replace(/[.?/]/g, "\\$&"));
+    return new RegExp(`^${literals.join(".*")}$`).test(url);
+  });
+}
+
 describe("port-links panel", () => {
+  it("opens links in the form that the app's URL permission allows", async () => {
+    const bridge = createMockBridge();
+    const publicLink = {
+      ...PROTECTED_LINK,
+      id: "lnk-2",
+      port: 8080,
+      url: "https://calm-otter-8080.bruny.link",
+    };
+    vi.spyOn(bridge, "listPortLinks").mockResolvedValue([PROTECTED_LINK, publicLink]);
+    const openUrl = vi.spyOn(bridge, "openUrl");
+    renderPanel(bridge);
+
+    for (const button of await screen.findAllByRole("button", { name: /^Open/ })) {
+      await userEvent.click(button);
+    }
+    const opened = openUrl.mock.calls.map(([url]) => url);
+    expect(opened).toEqual([
+      "https://calm-otter-7k2q.bruny.link/?_token=secret_tok_123",
+      "https://calm-otter-8080.bruny.link/",
+    ]);
+    expect(opened.every(mayOpen)).toBe(true);
+    expect(mayOpen(PROTECTED_LINK.url)).toBe(false);
+  });
+
   it("lists links without exposing raw _token query secrets in visible text", async () => {
     const bridge = createMockBridge();
     const listPortLinks = vi.spyOn(bridge, "listPortLinks").mockResolvedValue([PROTECTED_LINK]);

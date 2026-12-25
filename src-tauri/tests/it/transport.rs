@@ -192,6 +192,15 @@ async fn pinning_again_replaces_only_that_machines_host_keys() {
     assert_eq!(std::fs::read_to_string(&known_hosts).unwrap(), pinned);
     assert_eq!(mode(&known_hosts), 0o600);
 
+    for id in ["", "vm-1 evil", "vm-1\nother", "vm-1,*"] {
+        let vm = Vm {
+            id: id.into(),
+            ..machine.vm()
+        };
+        assert!(identity.pin_host_keys(&machine.cli, &vm).await.is_err());
+        assert_eq!(std::fs::read_to_string(&known_hosts).unwrap(), pinned);
+    }
+
     std::fs::write(&host_keys, "no keys here\n").unwrap();
     let vm = machine.vm();
     assert!(identity.pin_host_keys(&machine.cli, &vm).await.is_err());

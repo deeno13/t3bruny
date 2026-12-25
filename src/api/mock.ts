@@ -373,6 +373,7 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
       send("connect", next);
       return next;
     },
+    openApprovalPage: async () => {},
     cancelSignIn: async (vmId) => {
       const next: ConnectStatus = { ...getConnect(vmId), login: null };
       connectByVm.set(vmId, next);

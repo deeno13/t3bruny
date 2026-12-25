@@ -87,6 +87,13 @@ impl SshIdentity {
     /// Trusts the host keys a running machine has now, instead of any pinned for it before. They
     /// come over Bruny's authenticated connection, not from the SSH server being verified.
     pub async fn pin_host_keys(&self, cli: &BrunyCli, vm: &Vm) -> Result<()> {
+        // A space, comma or `*` in `known_hosts` would pin the keys for other machines too.
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        ensure!(
+            !vm.id.is_empty() && vm.id.chars().all(plain),
+            "Bruny gave the machine an id that can't be used for SSH: {:?}",
+            vm.id
+        );
         let printed = exec(cli, vm, PRINT_HOST_KEYS, "")
             .await
             .context("could not read the machine's SSH host keys")?;

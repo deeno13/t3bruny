@@ -2,8 +2,8 @@
 //! when the machine is deleted. Adapted from t3boat (see NOTICE).
 
 use crate::app::App;
-use crate::launchers::LaunchSpec;
-use anyhow::{Context, Result, ensure};
+use crate::launchers::{LaunchSpec, LauncherError};
+use anyhow::{Context, Result, anyhow, ensure};
 
 const BUNDLE_ID: &str = "com.t3tools.t3code";
 
@@ -29,7 +29,7 @@ impl App {
             let pairing_url = self.proxies.pairing_url(vm_id)?;
             let pairing_url = urlencoding::encode(&pairing_url);
             let url = format!("t3code://pair?pairingUrl={pairing_url}");
-            return Ok(runner.open_url(&url).await?);
+            return runner.open_url(&url).await.map_err(explain);
         }
         if let (Some(environment), Some(thread)) = (&record.environment_id, &thread_id) {
             let (environment, thread) = (
@@ -37,7 +37,7 @@ impl App {
                 urlencoding::encode(thread),
             );
             let url = format!("t3code://threads/{environment}/{thread}");
-            return Ok(runner.open_url(&url).await?);
+            return runner.open_url(&url).await.map_err(explain);
         }
         if cfg!(target_os = "macos") {
             // A bare link does not bring a running app to the front here.
@@ -45,9 +45,9 @@ impl App {
                 program: "open".into(),
                 args: vec!["-b".into(), BUNDLE_ID.into()],
             };
-            return Ok(runner.spawn(open).await?);
+            return runner.spawn(open).await.map_err(explain);
         }
-        Ok(runner.open_url("t3code://").await?)
+        runner.open_url("t3code://").await.map_err(explain)
     }
 
     /// Wakes the machine if need be and captures it anew.
@@ -67,4 +67,17 @@ impl App {
         self.emit("fleet", &self.fleet());
         Ok(())
     }
+}
+
+/// macOS's `open` says which of its calls failed when no app has the link or the bundle id.
+fn explain(error: LauncherError) -> anyhow::Error {
+    let text = error.to_string();
+    let not_found = [
+        "kLSApplicationNotFoundErr",
+        "LSCopyApplicationURLsForBundleIdentifier",
+    ];
+    if not_found.iter().any(|call| text.contains(call)) {
+        return anyhow!("T3 Code Desktop is not installed");
+    }
+    error.into()
 }

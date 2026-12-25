@@ -357,9 +357,15 @@ async fn a_link_lasts_until_it_expires_or_the_machine_ends_it() {
     assert_eq!(linked.call("list").await.status(), 503);
 }
 
-/// Writes down what would be opened.
+/// Writes down what would be opened, or fails with the error given.
 #[derive(Default)]
-struct Opened(Mutex<Vec<String>>);
+struct Opened(Mutex<Vec<String>>, Mutex<Option<LauncherError>>);
+
+impl Opened {
+    fn answer(&self) -> Result<(), LauncherError> {
+        self.1.lock().unwrap().clone().map_or(Ok(()), Err)
+    }
+}
 
 #[async_trait]
 impl LauncherRunner for Opened {
@@ -367,12 +373,12 @@ impl LauncherRunner for Opened {
         let args: Vec<_> = spec.args.iter().map(|arg| arg.to_string_lossy()).collect();
         let line = format!("{} {}", spec.program.display(), args.join(" "));
         self.0.lock().unwrap().push(line);
-        Ok(())
+        self.answer()
     }
 
     async fn open_url(&self, url: &str) -> Result<(), LauncherError> {
         self.0.lock().unwrap().push(url.to_owned());
-        Ok(())
+        self.answer()
     }
 }
 
@@ -478,6 +484,27 @@ async fn pairing_before_the_machine_was_ever_reached_asks_to_wake_it() {
     let error = app.open_in_t3_code(VM, None).await.unwrap_err();
     assert_eq!(error.to_string(), "Wake calm-otter first to pair it");
     assert_eq!(*opened.0.lock().unwrap(), [] as [String; 0]);
+}
+
+/// With what macOS's `open` prints for a link, and for a bundle id, that no app has.
+#[tokio::test]
+async fn opening_t3_code_says_when_it_is_not_installed() {
+    let (desktop, opened, _) = captured(FakeClock::new(at(0))).await;
+    for (printed, expected) in [
+        (
+            "No application knows how to open URL the link (Error Domain=NSOSStatusErrorDomain Code=-10814 \"kLSApplicationNotFoundErr: E.g. no application claims the file\").",
+            "T3 Code Desktop is not installed",
+        ),
+        (
+            "LSCopyApplicationURLsForBundleIdentifier() failed while trying to determine the application with bundle identifier com.t3tools.t3code.",
+            "T3 Code Desktop is not installed",
+        ),
+        ("something else", "something else"),
+    ] {
+        *opened.1.lock().unwrap() = Some(LauncherError::Other(printed.into()));
+        let error = desktop.app.open_in_t3_code(VM, None).await.unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
 }
 
 #[tokio::test]
