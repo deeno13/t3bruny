@@ -20,6 +20,7 @@ use t3bruny_lib::bruny::AuthEnv;
 use t3bruny_lib::clock::FakeClock;
 use t3bruny_lib::connect::{AgentLoginSource, AgentProvider, Cancelled, ConnectStatus};
 use t3bruny_lib::contracts::NoPoolLeaseGuard;
+use t3bruny_lib::contracts::Transport;
 use t3bruny_lib::launchers::{LaunchSpec, LauncherError, LauncherRunner};
 use t3bruny_lib::paths::AppPaths;
 use t3bruny_lib::proxy::staleness::is_stale;
@@ -45,6 +46,8 @@ impl LauncherRunner for Opened {
 
 #[derive(Default)]
 struct MockT3Connect {
+    unlinked: Mutex<bool>,
+    failing: Mutex<bool>,
     preferences: Mutex<Vec<Value>>,
     auth_headers: Mutex<Vec<Option<String>>>,
 }
@@ -68,11 +71,12 @@ async fn link_state(State(state): State<Arc<MockT3Connect>>, req: Request) -> Re
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned),
     );
+    let linked = !*state.unlinked.lock().unwrap();
     (
         StatusCode::OK,
         axum::Json(json!({
-            "linked": true,
-            "managedTunnelActive": true,
+            "linked": linked,
+            "managedTunnelActive": linked,
             "publishAgentActivity": true,
             "holdWebhooksWhileOffline": false
         })),
@@ -81,6 +85,16 @@ async fn link_state(State(state): State<Arc<MockT3Connect>>, req: Request) -> Re
 }
 
 async fn set_preferences(State(state): State<Arc<MockT3Connect>>, req: Request) -> Response {
+    if *state.failing.lock().unwrap() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if *state.unlinked.lock().unwrap() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({ "error": "not linked" })),
+        )
+            .into_response();
+    }
     let body = axum::body::to_bytes(req.into_body(), usize::MAX)
         .await
         .unwrap();
@@ -474,7 +488,9 @@ esac"#
 
 #[tokio::test]
 async fn enabling_at_the_tunnel_limit_says_so_and_can_be_turned_off() {
-    let (mock_t3_port, _mock_t3) = start_mock_t3().await;
+    let (mock_t3_port, mock_t3) = start_mock_t3().await;
+    // Real T3 Code rejects `/api/connect/preferences` with 400 when not linked.
+    *mock_t3.unlinked.lock().unwrap() = true;
     // `t3 up` waits for the tunnel in vain, then fails with Connect left on.
     let cli_script = r#"case "$*" in
   *"connect login --headless"*)
@@ -497,6 +513,7 @@ esac"#;
     assert!(status.connect_enabled);
     let problem = status.problem.unwrap();
     assert!(problem.contains("Unlink an environment"), "{problem}");
+    assert!(mock_t3.preferences.lock().unwrap().is_empty());
     // Still there when the popover is opened again.
     let status = rig.app.get_connect_status(VM).await.unwrap();
     assert_eq!(status.problem, Some(problem));
@@ -504,6 +521,100 @@ esac"#;
     let status = rig.app.disable_t3_connect(VM).await.unwrap();
     assert!(!status.connect_enabled);
     assert_eq!(status.problem, None);
+}
+
+/// Fake `bruny` whose `t3 up` fails with Connect left on, and which prints `status_file` when asked
+/// whether the Machine is reachable.
+fn unreachable_at_first_cli_script(status_file: &Path) -> String {
+    format!(
+        r#"case "$*" in
+  *"connect login --headless"*)
+    echo "Approve here: https://t3.codes/connect/approve?code=SLOW-1"
+    ;;
+  *"up --connect --headless --yes"*)
+    exit 1
+    ;;
+  *"connect status --json"*)
+    cat "{}"
+    ;;
+  *"status --json"*)
+    echo 't3bruny:t3={{"connect":{{"enabled":true}}}}'
+    ;;
+esac"#,
+        status_file.display()
+    )
+}
+
+const REACHABLE: &str =
+    r#"t3bruny:connect={"desired":true,"linked":true,"reachability":{"status":"reachable"}}"#;
+
+#[tokio::test]
+async fn a_slow_tunnel_still_holds_webhooks() {
+    let (mock_t3_port, mock_t3) = start_mock_t3().await;
+    let dir = tempfile::tempdir().unwrap();
+    let status_file = dir.path().join("status");
+    std::fs::write(
+        &status_file,
+        r#"t3bruny:connect={"desired":true,"linked":true,"reachability":{"status":"unreachable","cause":"tunnel_down","reason":"The tunnel is still connecting."}}"#,
+    )
+    .unwrap();
+    let cli_script = unreachable_at_first_cli_script(&status_file);
+    let rig = Rig::new(
+        "running",
+        &cli_script,
+        &tcp_forward_ssh_script(mock_t3_port),
+    )
+    .await;
+
+    // Takes as long as T3 Connect is given to become reachable.
+    let status = rig.app.enable_t3_connect(VM).await.unwrap();
+    assert!(status.problem.unwrap().contains("still connecting"));
+    let preferences = mock_t3.preferences.lock().unwrap().clone();
+    assert_eq!(preferences.len(), 1);
+    assert_eq!(preferences[0]["holdWebhooksWhileOffline"], true);
+}
+
+#[tokio::test]
+async fn webhooks_are_held_once_an_unlinked_machine_recovers() {
+    let (mock_t3_port, mock_t3) = start_mock_t3().await;
+    *mock_t3.unlinked.lock().unwrap() = true;
+    let dir = tempfile::tempdir().unwrap();
+    let status_file = dir.path().join("status");
+    std::fs::write(
+        &status_file,
+        "t3bruny:connect={\"desired\":true,\"linked\":false,\"reachability\":{\"status\":\"unreachable\",\"cause\":\"not_linked\"}}\nt3bruny:limit\n",
+    )
+    .unwrap();
+    let cli_script = unreachable_at_first_cli_script(&status_file);
+    let rig = Rig::new(
+        "running",
+        &cli_script,
+        &tcp_forward_ssh_script(mock_t3_port),
+    )
+    .await;
+
+    let status = rig.app.enable_t3_connect(VM).await.unwrap();
+    assert!(status.problem.is_some());
+    assert!(mock_t3.preferences.lock().unwrap().is_empty());
+
+    // A failure is shown, and the next look tries again.
+    *mock_t3.unlinked.lock().unwrap() = false;
+    *mock_t3.failing.lock().unwrap() = true;
+    std::fs::write(&status_file, REACHABLE).unwrap();
+    let status = rig.app.get_connect_status(VM).await.unwrap();
+    let problem = status.problem.unwrap();
+    assert!(problem.contains("holdWebhooksWhileOffline"), "{problem}");
+
+    *mock_t3.failing.lock().unwrap() = false;
+    let status = rig.app.get_connect_status(VM).await.unwrap();
+    assert_eq!(status.problem, None);
+    assert!(
+        rig.app.transport.tunnel_endpoint(VM).is_none(),
+        "the app must not leave its own tunnel open"
+    );
+    let preferences = mock_t3.preferences.lock().unwrap().clone();
+    assert_eq!(preferences.len(), 1);
+    assert_eq!(preferences[0]["holdWebhooksWhileOffline"], true);
 }
 
 #[tokio::test]

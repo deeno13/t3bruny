@@ -420,7 +420,18 @@ impl App {
                     }
                     // Only one that is known: right after a wake, T3 is still connecting.
                     if self.connect_snapshot(vm_id).problem.is_some() {
-                        self.check_connect(&cli, &vm).await;
+                        let reach = self.check_connect(&cli, &vm).await;
+                        let status = self.connect_snapshot(vm_id);
+                        // It may not have been linked yet when T3 Connect was turned on.
+                        if reach == Some(Reach::Settled)
+                            && status.connect_enabled
+                            && status.problem.is_none()
+                            && let Some(token) = &record.proxy.upstream_token
+                            && let Err(e) = self.configure_hold_webhooks(vm_id, token).await
+                        {
+                            // Kept as the problem, so that the next look tries again.
+                            self.connect.set_problem(vm_id, Some(format!("{e:#}")));
+                        }
                     }
                 }
                 Ok(_) => {
@@ -492,6 +503,7 @@ impl App {
         self.set_connect_enabled(vm_id, true)?;
 
         let up_cmd = cli.background_command("exec", [vm.name.as_str(), "--", CONNECT_UP_SCRIPT]);
+        let mut reach = None;
         if let Err(err) = process::run(up_cmd, "", UP_TIMEOUT).await {
             // Reconcile if T3 explicitly reports Connect is still off; otherwise stay fail-safe true.
             if self.probe_connect_enabled(&cli, &vm).await == Some(false) {
@@ -499,8 +511,18 @@ impl App {
                 return Err(err).context("T3 Connect setup failed");
             }
             // It also fails when it is on but not reachable, which T3 explains when asked.
-            if self.check_connect(&cli, &vm).await.is_none() {
+            reach = self.check_connect(&cli, &vm).await;
+            if reach.is_none() {
                 return Err(err).context("T3 Connect setup failed");
+            }
+        }
+
+        if reach != Some(Reach::Settled) {
+            for _ in 0..CHECKS_AFTER_ENABLE {
+                if self.check_connect(&cli, &vm).await != Some(Reach::Unreachable) {
+                    break;
+                }
+                tokio::time::sleep(CHECK_INTERVAL).await;
             }
         }
 
@@ -509,12 +531,6 @@ impl App {
             .upstream_token
             .context("T3 Code is not set up on this Machine yet")?;
         self.configure_hold_webhooks(vm_id, &token).await?;
-        for _ in 0..CHECKS_AFTER_ENABLE {
-            if self.check_connect(&cli, &vm).await != Some(Reach::Unreachable) {
-                break;
-            }
-            tokio::time::sleep(CHECK_INTERVAL).await;
-        }
 
         drop(_guard);
         Ok(self.connect_snapshot(vm_id))
@@ -644,7 +660,21 @@ impl App {
         }
     }
 
+    /// Does nothing until the Machine is linked, because T3 refuses preferences before that.
     async fn configure_hold_webhooks(&self, vm_id: &str, token: &str) -> Result<()> {
+        let was_open = self.tunnel_endpoint(vm_id).is_some();
+        let configured = self.send_hold_webhooks(vm_id, token).await;
+        // Idle Tunnel Teardown only closes a tunnel that T3 Code has used.
+        if !was_open {
+            match self.proxies.machine(vm_id) {
+                Some(proxy) => proxy.close_unused_tunnel().await,
+                None => self.transport.close_tunnel(vm_id).await,
+            }
+        }
+        configured
+    }
+
+    async fn send_hold_webhooks(&self, vm_id: &str, token: &str) -> Result<()> {
         let endpoint = self
             .transport
             .ensure_tunnel(vm_id)
@@ -665,6 +695,9 @@ impl App {
         )
         .await
         .context("could not verify T3 Connect state")?;
+        if state["linked"] == false {
+            return Ok(());
+        }
         let preferences = json!({
             "publishAgentActivity": state["publishAgentActivity"].as_bool().unwrap_or(false),
             "holdWebhooksWhileOffline": true,

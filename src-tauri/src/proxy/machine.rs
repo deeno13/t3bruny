@@ -314,6 +314,14 @@ impl ProxyMachine {
         rests
     }
 
+    /// Closes a tunnel the app opened for itself, unless T3 Code uses it by now.
+    pub(crate) async fn close_unused_tunnel(&self) {
+        let _connecting = self.connecting.lock().await;
+        if !self.gate.is_live() {
+            self.close_tunnel().await;
+        }
+    }
+
     /// Answers recorded so far may no longer describe the machine.
     pub(super) fn changed(&self) {
         self.recordings.with(|recorded| recorded.cache.epoch += 1);
