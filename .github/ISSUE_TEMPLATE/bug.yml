@@ -1,0 +1,48 @@
+name: Bug report
+description: Something in t3bruny doesn't work
+labels: [bug, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Don't paste Bruny `abx_` API keys or Port Link URLs containing `_token`.** Check screenshots too.
+
+        Report security problems [privately](https://github.com/deeno13/t3bruny/security/advisories/new), not here.
+  - type: input
+    id: t3bruny
+    attributes:
+      label: t3bruny version
+      description: Finder > Get Info on t3bruny.app, or the commit you built.
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and chip
+      placeholder: macOS version, Apple Silicon or Intel
+    validations:
+      required: true
+  - type: input
+    id: bruny
+    attributes:
+      label: bruny CLI version
+      description: "`bruny --version`"
+    validations:
+      required: true
+  - type: input
+    id: t3code
+    attributes:
+      label: T3 Code version
+      description: If the bug involves T3 Code.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What you expected and what happened
+    validations:
+      required: true
