@@ -261,6 +261,7 @@ srv = socket.socket()
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", lp))
 srv.listen(32)
+print("forwarding", flush=True)
 def pipe(a, b):
     try:
         while True:
@@ -295,6 +296,7 @@ s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", int(sys.argv[1])))
 s.listen(8)
+print("forwarding", flush=True)
 time.sleep(60)
 ' "$local_port""#,
         pid_file.display()
@@ -941,6 +943,37 @@ async fn a_callback_port_in_use_is_not_taken_for_the_forward() {
     let error = refused_sign_in(Some(AgentProvider::Codex), &url).await;
     assert!(error.contains(&format!("port {port}")), "{error}");
     assert!(error.contains("already in use"), "{error}");
+}
+
+#[tokio::test]
+async fn another_program_on_the_callback_port_is_not_taken_for_the_forward() {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let cli_script = format!(
+        r#"case "$*" in
+  *check_claude*) printf 't3bruny:claude=none\nt3bruny:codex=none\n' ;;
+  *touch*/stopped*) exit 0 ;;
+  *) echo 'https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fauth%2Fcallback'
+     exec sleep 60 ;;
+esac"#
+    );
+    // It answers while `ssh` is still on its way to being refused.
+    let ssh = format!(
+        r#"echo 'some notice'
+nc -lk 127.0.0.1 {port} >/dev/null 2>&1 &
+sleep 1
+kill $!
+echo 'Permission denied (publickey).' >&2
+exit 255"#
+    );
+    let rig = Rig::new("running", &cli_script, &ssh).await;
+
+    let sign_in = rig.app.start_agent_sign_in(VM, AgentProvider::Codex).await;
+
+    let error = format!("{:#}", sign_in.unwrap_err());
+    assert!(error.contains("Permission denied"), "{error}");
+    assert_eq!(*rig.opened.0.lock().unwrap(), [] as [String; 0]);
 }
 
 #[tokio::test]

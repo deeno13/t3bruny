@@ -13,18 +13,17 @@ use super::{
 use crate::app::App;
 use crate::bruny::{BrunyCli, Vm};
 use crate::process;
+use crate::transport::ssh_tunnel::FORWARDING;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::time::Instant;
 use url::Url;
 
 const DETECT_TIMEOUT: Duration = Duration::from_secs(30);
 const URL_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const FORWARD_READY_TIMEOUT: Duration = Duration::from_secs(20);
-const FORWARD_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -300,7 +299,7 @@ impl App {
             // Forward host 127.0.0.1:<port> -> VM 127.0.0.1:<port> with hardened SSH flags.
             let forward_cmd = self.transport.forward_command(&cli, &vm, port, port);
             let mut forward = ManagedChild::spawn(forward_cmd)?;
-            let ready = wait_for_local_port(port, &mut forward).await;
+            let ready = wait_for_forward(&mut forward).await;
             if let Err(e) = ready {
                 forward.stop().await;
                 return Err(e)
@@ -340,26 +339,29 @@ impl App {
     }
 }
 
-async fn wait_for_local_port(port: u16, forward: &mut ManagedChild) -> Result<()> {
-    let deadline = Instant::now() + FORWARD_READY_TIMEOUT;
-    loop {
-        if let Some(child) = forward.child.as_mut()
-            && let Some(status) = child.try_wait()?
-        {
-            let _ = status;
-            forward.wait().await?;
-            bail!("ssh callback forward exited early");
+/// Waits until `ssh` says it listens, and is still there to do so.
+async fn wait_for_forward(forward: &mut ManagedChild) -> Result<()> {
+    let opened = async {
+        while let Some(line) = forward.lines.recv().await {
+            if line != FORWARDING {
+                continue;
+            }
+            if let Some(child) = forward.child.as_mut()
+                && child.try_wait()?.is_none()
+            {
+                return Ok(());
+            }
+            break;
         }
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            bail!(
-                "ssh callback forward did not open within {}s",
-                FORWARD_READY_TIMEOUT.as_secs()
-            );
-        }
-        tokio::time::sleep(FORWARD_POLL).await;
+        forward.wait().await?;
+        bail!("ssh callback forward exited early")
+    };
+    match tokio::time::timeout(FORWARD_READY_TIMEOUT, opened).await {
+        Ok(opened) => opened,
+        Err(_) => bail!(
+            "ssh callback forward did not open within {}s",
+            FORWARD_READY_TIMEOUT.as_secs()
+        ),
     }
 }
 

@@ -13,8 +13,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStderr, Command};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -27,6 +27,8 @@ const OPEN_POLL: Duration = Duration::from_millis(50);
 /// Another program can take the port picked for a tunnel before `ssh` does.
 const PORT_ATTEMPTS: usize = 3;
 const PORT_TAKEN: &str = "cannot listen to port";
+/// What `ssh` prints once it listens on the local port.
+pub(crate) const FORWARDING: &str = "forwarding";
 const CLOSED: &str = "the tunnel was closed while it was opening";
 
 pub struct PrivateSshTunnel {
@@ -68,7 +70,8 @@ impl PrivateSshTunnel {
     }
 
     /// Builds a hardened app-owned `ssh -N -L` command forwarding `local_port` on loopback
-    /// to `remote_port` on the VM's loopback. Reuses every ADR-0003 hardening option.
+    /// to `remote_port` on the VM's loopback. Reuses every ADR-0003 hardening option. It prints
+    /// `FORWARDING` once it listens; a port that merely answers may be another program's.
     pub(crate) fn forward_command(
         &self,
         cli: &BrunyCli,
@@ -96,6 +99,10 @@ impl PrivateSshTunnel {
             "StrictHostKeyChecking=yes".to_owned(),
             "ControlMaster=no".to_owned(),
             "ControlPath=none".to_owned(),
+            // Run only after it is let into the machine and, given `ExitOnForwardFailure`, has
+            // the local port.
+            "PermitLocalCommand=yes".to_owned(),
+            format!("LocalCommand=echo {FORWARDING}"),
             format!("ProxyCommand={}", proxy_command(cli, &vm.name)),
         ] {
             cmd.arg("-o").arg(option);
@@ -206,18 +213,17 @@ impl Slot {
             let exited = {
                 let mut state = self.state();
                 let tunnel = state.tunnel.as_mut().context(CLOSED)?;
-                if tunnel.is_alive() {
-                    None
-                } else {
+                if !tunnel.is_alive() {
                     state.tunnel.take()
+                } else if tunnel.forwarding.try_recv().is_ok() {
+                    tunnel.ready = true;
+                    return Ok(Ok(TunnelEndpoint { port }));
+                } else {
+                    None
                 }
             };
             if let Some(mut tunnel) = exited {
                 return Ok(Err(tunnel.last_words().await));
-            }
-            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                self.state().tunnel.as_mut().context(CLOSED)?.ready = true;
-                return Ok(Ok(TunnelEndpoint { port }));
             }
             ensure!(
                 Instant::now() < deadline,
@@ -242,18 +248,34 @@ impl Drop for CloseUnlessReady<'_> {
 struct Tunnel {
     child: Child,
     port: u16,
+    /// Told once `ssh` says it forwards the port.
+    forwarding: oneshot::Receiver<()>,
     ready: bool,
     stderr: JoinHandle<String>,
 }
 
 impl Tunnel {
     fn start(mut cmd: Command, port: u16) -> Result<Self> {
-        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().context("could not start ssh")?;
+        let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
+        let (tell, forwarding) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut tell = Some(tell);
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line == FORWARDING
+                    && let Some(tell) = tell.take()
+                {
+                    let _ = tell.send(());
+                }
+            }
+        });
         Ok(Self {
             child,
             port,
+            forwarding,
             ready: false,
             stderr: tokio::spawn(read_stderr(stderr)),
         })

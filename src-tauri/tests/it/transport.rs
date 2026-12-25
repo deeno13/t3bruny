@@ -12,13 +12,15 @@ use t3bruny_lib::transport::{BrunyAccess, PrivateSshTunnel, SshIdentity};
 const HOST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyOne";
 
 /// An `ssh` that notes its arguments and, like the real one, has a child of its own. That child
-/// listens on the local port of `-L`.
+/// listens on the local port of `-L`, which is then confirmed on stdout.
 const FORWARD: &str = r#"
     printf '%s\n' "$@" > "$0.args"
     while [ "$1" != -L ]; do shift; done
     port=${2#127.0.0.1:}; port=${port%%:*}
     nc -lk 127.0.0.1 "$port" >/dev/null &
     echo "$$ $!" >> "$0.pids"
+    until nc -z 127.0.0.1 "$port"; do sleep 0.02; done
+    echo forwarding
     wait"#;
 
 struct SignedIn(Arc<BrunyRestClient>, BrunyCli);
@@ -240,6 +242,10 @@ async fn ssh_is_started_with_every_hardened_option() {
         "-o".to_owned(),
         "ControlPath=none".to_owned(),
         "-o".to_owned(),
+        "PermitLocalCommand=yes".to_owned(),
+        "-o".to_owned(),
+        "LocalCommand=echo forwarding".to_owned(),
+        "-o".to_owned(),
         format!(
             "ProxyCommand=\"{}\" ssh --no-wake worker-01 --stdio --path auto",
             bin.display()
@@ -345,6 +351,21 @@ async fn a_local_port_taken_meanwhile_is_swapped_for_another() {
     );
     let machine = Machine::new("running", &taken_once, "").await;
     machine.tunnel.ensure_tunnel("vm-1").await.unwrap();
+}
+
+#[tokio::test]
+async fn another_program_on_the_port_is_not_taken_for_the_tunnel() {
+    // It answers while `ssh` is still on its way to refusing the machine.
+    let refused = r#"
+        while [ "$1" != -L ]; do shift; done
+        port=${2#127.0.0.1:}; port=${port%%:*}
+        nc -lk 127.0.0.1 "$port" >/dev/null 2>&1 &
+        sleep 1
+        kill $!
+        echo 'Host key verification failed.' >&2
+        exit 255"#;
+    let error = Machine::new("running", refused, "").await.failure().await;
+    assert!(error.contains("not the one pinned"), "{error}");
 }
 
 #[tokio::test]
