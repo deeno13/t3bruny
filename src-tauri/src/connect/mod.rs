@@ -13,7 +13,7 @@ pub use agent_signin::{
 use crate::app::App;
 use crate::bruny::{PowerState, Vm};
 use crate::contracts::Transport;
-use crate::process;
+use crate::process::{self, ProcessError};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Method;
 use serde::Serialize;
@@ -280,6 +280,14 @@ pub(super) fn check_approval_url(kind: LoginKind, url: &str) -> Result<String> {
     Ok(url.into())
 }
 
+fn has_approval_url(line: &str) -> bool {
+    use LoginKind::{Claude, Codex, T3Connect};
+    extract_url(line).is_some_and(|url| {
+        let mut kinds = [T3Connect, Claude, Codex].into_iter();
+        kinds.any(|kind| check_approval_url(kind, &url).is_ok())
+    })
+}
+
 /// Ensures the active login slot is always released on return, error, or future drop.
 struct LoginGuard<'a> {
     app: &'a App,
@@ -297,7 +305,8 @@ impl Drop for LoginGuard<'_> {
 /// A spawned child process whose entire process group is terminated on drop.
 pub(super) struct ManagedChild {
     child: Option<Child>,
-    stdout_task: JoinHandle<()>,
+    /// Answers what was printed, in case that is where the command said why it failed.
+    stdout_task: JoinHandle<String>,
     stderr_task: JoinHandle<String>,
     pub(super) lines: mpsc::UnboundedReceiver<String>,
 }
@@ -315,9 +324,16 @@ impl ManagedChild {
         let (tx, rx) = mpsc::unbounded_channel();
         let stdout_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut said = String::new();
             while let Ok(Some(line)) = lines.next_line().await {
-                let _ = tx.send(process::redact(&line));
+                let line = process::redact(&line);
+                if !has_approval_url(&line) {
+                    said.push_str(&line);
+                    said.push('\n');
+                }
+                let _ = tx.send(line);
             }
+            said
         });
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
@@ -350,7 +366,11 @@ impl ManagedChild {
         };
         let status = child.wait().await?;
         self.child = None;
-        let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.stdout_task).await;
+        let stdout = tokio::time::timeout(Duration::from_secs(1), &mut self.stdout_task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
         let stderr = tokio::time::timeout(Duration::from_secs(1), &mut self.stderr_task)
             .await
             .ok()
@@ -361,6 +381,7 @@ impl ManagedChild {
         }
         let detail = last_non_empty_line(&stderr)
             .map(str::to_owned)
+            .or_else(|| failure_reason(&stdout))
             .unwrap_or_else(|| status.to_string());
         Err(anyhow!("{detail}"))
     }
@@ -482,7 +503,7 @@ impl App {
     /// 5. Persists `connect_enabled = true` on `MachineRecord`.
     /// 6. Checks that other devices can reach the Machine, and says why not in `problem`.
     pub async fn enable_t3_connect(&self, vm_id: &str) -> Result<ConnectStatus> {
-        let record = self
+        let _record = self
             .store
             .read(|state| state.machines.get(vm_id).cloned())
             .context("T3 Code is not enabled on this Machine")?;
@@ -527,7 +548,7 @@ impl App {
 
         let up_cmd = cli.background_command("exec", [vm.name.as_str(), "--", CONNECT_UP_SCRIPT]);
         let mut reach = None;
-        if let Err(err) = process::run(up_cmd, "", UP_TIMEOUT).await {
+        if let Err(err) = run_t3_up(up_cmd).await {
             // Reconcile if T3 explicitly reports Connect is still off; otherwise stay fail-safe true.
             if self.probe_connect_enabled(&cli, &vm).await == Some(false) {
                 let _ = self.set_connect_enabled(vm_id, false);
@@ -549,9 +570,10 @@ impl App {
             }
         }
 
-        let token = record
-            .proxy
-            .upstream_token
+        // Read this late since waking the Machine may have renewed it.
+        let token = self
+            .store
+            .read(|state| state.machines.get(vm_id)?.proxy.upstream_token.clone())
             .context("T3 Code is not set up on this Machine yet")?;
         self.configure_hold_webhooks(vm_id, &token).await?;
 
@@ -585,7 +607,7 @@ impl App {
 
         let down_cmd =
             cli.background_command("exec", [vm.name.as_str(), "--", CONNECT_DOWN_SCRIPT]);
-        process::run(down_cmd, "", UP_TIMEOUT)
+        run_t3_up(down_cmd)
             .await
             .context("failed to disable T3 Connect with --no-connect")?;
 
@@ -696,16 +718,25 @@ impl App {
 
     /// Does nothing until the Machine is linked, because T3 refuses preferences before that.
     async fn configure_hold_webhooks(&self, vm_id: &str, token: &str) -> Result<()> {
+        self.with_own_tunnel(vm_id, self.send_hold_webhooks(vm_id, token))
+            .await
+    }
+
+    /// Does `work` of the app's own through the tunnel to a machine. It stays open meanwhile, and
+    /// is closed after unless something else uses it: Idle Tunnel Teardown only closes one that
+    /// T3 Code has used.
+    pub(crate) async fn with_own_tunnel<T>(&self, vm_id: &str, work: impl Future<Output = T>) -> T {
+        let hold = self.proxies.machine(vm_id).map(|proxy| proxy.hold());
         let was_open = self.tunnel_endpoint(vm_id).is_some();
-        let configured = self.send_hold_webhooks(vm_id, token).await;
-        // Idle Tunnel Teardown only closes a tunnel that T3 Code has used.
-        if !was_open {
-            match self.proxies.machine(vm_id) {
-                Some(proxy) => proxy.close_unused_tunnel().await,
-                None => self.transport.close_tunnel(vm_id).await,
-            }
+        let done = work.await;
+        drop(hold);
+        match (self.proxies.machine(vm_id), self.lifecycle.transport()) {
+            (Some(proxy), _) => proxy.close_unused_tunnel().await,
+            (None, _) if was_open => {}
+            (None, Some(transport)) => transport.close_tunnel(vm_id).await,
+            (None, None) => self.transport.close_tunnel(vm_id).await,
         }
-        configured
+        done
     }
 
     async fn send_hold_webhooks(&self, vm_id: &str, token: &str) -> Result<()> {
@@ -849,6 +880,51 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
+/// Why a command failed, going by what it printed. T3 Code logs most errors as
+/// `[time] ERROR (#1): <Name>: <message>` with a stack trace after it; anything else ends with the
+/// reason.
+fn failure_reason(said: &str) -> Option<String> {
+    let said = strip_ansi(said);
+    let lines: Vec<_> = said
+        .lines()
+        .map(str::trim)
+        // T3 prints no pairing details here today. They must not be shown if it ever does.
+        .filter(|l| !l.is_empty() && !l.contains("token=") && !l.starts_with("Token:"))
+        .collect();
+    let is_trace =
+        |l: &str| l.starts_with("at ") || l.contains("[cause]:") || l.trim_matches('}').is_empty();
+    let logged = lines.iter().enumerate().rev().find_map(|(at, line)| {
+        let (_, rest) = line.split_once("ERROR (#")?;
+        Some((at, rest.split_once(':')?.1))
+    });
+    let Some((at, first)) = logged else {
+        let last = lines.iter().rev().find(|l| !is_trace(l));
+        return last.map(|l| (*l).to_owned());
+    };
+    let more = lines[at + 1..].iter().copied().take_while(|l| !is_trace(l));
+    let reason: Vec<_> = std::iter::once(first).chain(more).collect();
+    let reason = reason.join("\n");
+    let reason = match reason.trim().split_once(": ") {
+        Some((name, message)) if name.ends_with("Error") && !name.contains(' ') => message,
+        _ => reason.trim(),
+    };
+    (!reason.is_empty()).then(|| reason.to_owned())
+}
+
+/// Runs `t3 up`, whose script sends all it prints to stderr.
+async fn run_t3_up(cmd: Command) -> Result<()> {
+    match process::run(cmd, "", UP_TIMEOUT).await {
+        Ok(_) => Ok(()),
+        Err(ProcessError::Failed(said)) => {
+            let reason = failure_reason(&said);
+            Err(anyhow!(
+                reason.unwrap_or_else(|| "T3 Code did not say why".into())
+            ))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn last_non_empty_line(text: &str) -> Option<&str> {
     text.lines().rev().map(str::trim).find(|l| !l.is_empty())
 }
@@ -895,12 +971,12 @@ rm -rf "$d""#
 const CONNECT_UP_SCRIPT: &str = r#"export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 t3="$HOME/.local/bin/t3"
 [ -x "$t3" ] || t3="$(command -v t3 || echo "$t3")"
-"$t3" up --connect --headless --yes </dev/null 2>&1"#;
+"$t3" up --connect --headless --yes </dev/null >&2"#;
 
 const CONNECT_DOWN_SCRIPT: &str = r#"export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 t3="$HOME/.local/bin/t3"
 [ -x "$t3" ] || t3="$(command -v t3 || echo "$t3")"
-"$t3" up --no-connect --headless --yes </dev/null 2>&1"#;
+"$t3" up --no-connect --headless --yes </dev/null >&2"#;
 
 const CONNECT_STATUS_SCRIPT: &str = r#"export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 t3="$HOME/.local/bin/t3"
@@ -932,6 +1008,36 @@ mod tests {
         );
         assert_eq!(extract_url("no link here"), None);
         assert_eq!(extract_url("file:///etc/passwd"), None);
+    }
+
+    #[test]
+    fn a_failure_is_told_by_its_reason_alone() {
+        for (said, reason) in [
+            (
+                "[23:11:23.006] \x1b[31mERROR\x1b[0m (#1): DeniedError: It was denied.\n    at a (b:1)",
+                Some("It was denied."),
+            ),
+            // A message of two lines, and one that starts on the next line.
+            (
+                "[23:11:23.006] ERROR (#1): PendingError: Wait for it: now.\nThen retry.\n  at a",
+                Some("Wait for it: now.\nThen retry."),
+            ),
+            (
+                "[23:11:23.006] ERROR (#1):\n  DeniedError: It was denied.\n  at a",
+                Some("It was denied."),
+            ),
+            (
+                "Checking\n\nERROR\n  Unknown flag: --up\n",
+                Some("Unknown flag: --up"),
+            ),
+            (
+                "Failed.\nPair at http://x/pair#token=secret\nToken: secret",
+                Some("Failed."),
+            ),
+            ("    at a (b:1)\n}\n", None),
+        ] {
+            assert_eq!(failure_reason(said).as_deref(), reason, "{said}");
+        }
     }
 
     #[test]

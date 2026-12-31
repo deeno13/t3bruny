@@ -183,6 +183,19 @@ impl PhaseGate {
         true
     }
 
+    /// Counts an action of the app itself until `end_action`, whether or not the machine is live.
+    pub fn hold(&self) {
+        let mut state = self.state();
+        state.actions += 1;
+        state.used_at = self.clock.now();
+    }
+
+    /// Whether neither T3 Code nor the app itself uses the machine.
+    pub fn is_unused(&self) -> bool {
+        let state = self.state();
+        !self.is_live() && state.actions == 0
+    }
+
     pub fn end_action(&self) {
         let mut state = self.state();
         state.actions -= 1;
@@ -211,6 +224,15 @@ mod tests {
         assert!(!gate.rest_if_idle(idle), "used since");
         assert!(gate.rest_if_idle(gate.idle_since().unwrap()));
         assert!(gate.is_resting() && gate.phase() == ProxyPhase::CachedWhileRunning);
+
+        // The app's own work counts from before the machine is live.
+        assert!(gate.is_unused());
+        gate.hold();
+        assert!(!gate.is_unused());
+        gate.go_live(Some(PowerState::Running));
+        assert_eq!(gate.idle_since(), None);
+        gate.end_action();
+        assert!(gate.idle_since().is_some() && !gate.is_unused());
     }
 
     #[test]

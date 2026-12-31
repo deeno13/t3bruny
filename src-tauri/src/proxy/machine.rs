@@ -389,10 +389,11 @@ impl ProxyMachine {
         rests
     }
 
-    /// Closes a tunnel the app opened for itself, unless T3 Code uses it by now.
+    /// Closes a tunnel the app opened for itself, unless T3 Code or more of the app's own work
+    /// uses it by now.
     pub(crate) async fn close_unused_tunnel(&self) {
         let _connecting = self.connecting.lock().await;
-        if !self.gate.is_live() {
+        if self.gate.is_unused() {
             self.close_tunnel().await;
         }
     }
@@ -409,6 +410,12 @@ impl ProxyMachine {
             self.changed();
             Action(self.clone())
         })
+    }
+
+    /// Keeps the tunnel open for work of the app's own, live or not, until the answer is dropped.
+    pub(crate) fn hold(self: &Arc<Self>) -> Action {
+        self.gate.hold();
+        Action(self.clone())
     }
 
     /// Closes the tunnel a server fell silent on, so the next request looks at the machine anew
@@ -485,7 +492,7 @@ fn is_unanswered(error: &anyhow::Error) -> bool {
 }
 
 /// Something under way on the machine that its tunnel stays open for.
-pub(super) struct Action(Arc<ProxyMachine>);
+pub(crate) struct Action(Arc<ProxyMachine>);
 
 impl Drop for Action {
     fn drop(&mut self) {

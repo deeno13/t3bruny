@@ -412,6 +412,7 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
         remoteUrl: `https://github.com/example/${name}.git`,
         branch: "main",
         pushed: true,
+        unpushedCommits: 0,
         destinationPath: `~/work/${name}`,
         envFiles: [".env"],
       };
@@ -423,6 +424,7 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
         projectName: name,
         remoteUrl: `https://github.com/example/${name}.git`,
         branch: "main",
+        unpushedCommits: 0,
         cwd: `~/work/${name}`,
         envFilesWritten: includeEnvFiles ? [".env"] : [],
         envLinesScrubbed: includeEnvFiles ? 1 : 0,

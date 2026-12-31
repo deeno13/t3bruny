@@ -409,6 +409,46 @@ async fn blocked_user_push_does_not_wake_paused_machine() {
 }
 
 #[test]
+fn a_file_that_cannot_be_staged_is_named() {
+    let fixture = tempfile::tempdir().unwrap();
+    let locked = write(fixture.path(), "db/data/ibdata1", "x");
+    write(fixture.path(), "README.md", "x");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let staged = |excludes: &[String]| stage_and_scan(fixture.path(), Some("work/x"), excludes);
+
+    let error = staged(&[]).err().unwrap().to_string();
+    assert!(
+        error.starts_with("could not read \"db/data/ibdata1\": Permission denied"),
+        "{error}"
+    );
+    assert_eq!(staged(&["db".into()]).unwrap().file_count, 1);
+
+    let folder = locked.parent().unwrap();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+    let error = staged(&[]).err().unwrap().to_string();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(error.contains("\"db/data\""), "{error}");
+}
+
+#[tokio::test]
+async fn a_path_that_is_not_full_is_refused_before_anything_wakes() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let mock = MockBruny::start().await;
+    mock.on("/v1/vms/vm-1", 200, vm("vm-1", "calm-otter", "stopped"));
+    let app = recording_app(app_dir.path(), &mock, &fake_cli(app_dir.path(), "exit 0"));
+    let local = Path::new("Projects/out");
+
+    let pull = app.pull_folder("vm-1", "work/app/", local, false).await;
+    let error = pull.unwrap_err().to_string();
+    assert!(error.contains("not a full path"), "{error}");
+    assert_eq!(app.pulls()["vm-1"], PullState::Failed { error });
+    let push = app.push_folder("vm-1", local, None, &[], false).await;
+    let error = push.unwrap_err().to_string();
+    assert!(error.contains("not a full path"), "{error}");
+    assert_eq!(mock.count("POST /v1/vms/vm-1/actions"), 0);
+}
+
+#[test]
 fn scrub_env_leaves_source_file_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let env_file = write(

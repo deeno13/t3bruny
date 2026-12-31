@@ -3,9 +3,9 @@
 use crate::app::App;
 use crate::bruny::{BrunyCli, PowerState, Vm};
 use crate::contracts::Transport;
-use crate::process;
+use crate::process::{self, ProcessError};
 use crate::provision::{CreatedMachine, forked_machines};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -81,7 +81,9 @@ impl App {
             args.extend(["--description", description]);
         }
         let cmd = cli.background_command("snapshot", args);
-        let printed = process::run(cmd, "", WORK_TIMEOUT).await?;
+        let printed = process::run(cmd, "", WORK_TIMEOUT)
+            .await
+            .map_err(|e| unfinished("Snapshot", e))?;
         serde_json::from_str(&printed)
             .context("Bruny took a Snapshot, but t3bruny does not understand its answer")
     }
@@ -142,7 +144,7 @@ impl App {
         let printed = process::run(cmd, "", WORK_TIMEOUT).await;
         // Also after a failure, which may have left some machines made.
         self.refresh_fleet().await;
-        let machines = forked_machines(&printed?)?;
+        let machines = forked_machines(&printed.map_err(|e| unfinished("fork", e))?)?;
         // Each carries a copy of a T3 identity until it is set up, whenever that is.
         self.store.update(|state| {
             state
@@ -202,8 +204,15 @@ impl App {
         self.forget_t3_state(&vm.id).await?;
         let cmd = cli.background_command("restore", [&vm.name, snapshot, "--yes"]);
         let restored = process::run(cmd, "", WORK_TIMEOUT).await;
+        // A refused restore changed nothing, so what was recorded can still be read.
+        if matches!(restored, Ok(_) | Err(ProcessError::TimedOut(_)))
+            && let Err(e) = self.drop_recordings(&vm.id)
+        {
+            // Tried again once the server is checked, since its version is not known any more.
+            tracing::error!("after the restore of {}: {e:#}", vm.name);
+        }
         self.refresh_fleet().await;
-        restored?;
+        restored.map_err(|e| unfinished("restore", e))?;
         // A Paused machine is checked when it is next woken.
         let running = self
             .cached_vms()
@@ -215,18 +224,13 @@ impl App {
         Ok(())
     }
 
-    /// Drops what is known of a machine's T3 server, which a restore rolls back. With no version
-    /// recorded, the SSH key, host key pin and server are all checked again.
+    /// Drops what is known of a machine's T3 server, which a restore rolls back, but not what was
+    /// recorded of it. With no version recorded, the SSH key, host key pin and server are all
+    /// checked again.
     async fn forget_t3_state(&self, vm_id: &str) -> Result<()> {
         self.transport.close_tunnel(vm_id).await;
         if let Some(transport) = self.lifecycle.transport() {
             transport.close_tunnel(vm_id).await;
-        }
-        match std::fs::remove_dir_all(self.paths.recordings_dir(vm_id)) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Err(e).context("could not drop the Machine's cached T3 state");
-            }
-            _ => {}
         }
         self.store.update(|state| {
             if let Some(record) = state.machines.get_mut(vm_id) {
@@ -239,6 +243,15 @@ impl App {
             }
             Ok(())
         })
+    }
+
+    fn drop_recordings(&self, vm_id: &str) -> Result<()> {
+        match std::fs::remove_dir_all(self.paths.recordings_dir(vm_id)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                Err(e).context("could not drop the Machine's cached T3 state")
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn require_cli(&self) -> Result<BrunyCli> {
@@ -254,6 +267,18 @@ impl App {
             vm.name
         );
         Ok(vm)
+    }
+}
+
+/// Only `bruny` was stopped by a timeout: Bruny goes on with what it was asked for.
+fn unfinished(work: &str, error: ProcessError) -> anyhow::Error {
+    match error {
+        ProcessError::TimedOut(limit) => anyhow!(
+            "Bruny has not finished the {work} after {} minutes. It may still complete, so check \
+             before trying again.",
+            limit.as_secs() / 60
+        ),
+        e => e.into(),
     }
 }
 
@@ -282,6 +307,17 @@ fn check_reference(reference: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timeout_says_that_bruny_may_still_finish() {
+        let late = unfinished("fork", ProcessError::TimedOut(WORK_TIMEOUT)).to_string();
+        assert!(
+            late.starts_with("Bruny has not finished the fork after 10 minutes. It may still"),
+            "{late}"
+        );
+        let refused = unfinished("fork", ProcessError::Failed("no such snapshot".into()));
+        assert_eq!(refused.to_string(), "no such snapshot");
+    }
 
     #[test]
     fn new_names_cannot_pass_for_flags_or_shell_code() {

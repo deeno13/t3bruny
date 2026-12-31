@@ -374,7 +374,8 @@ async fn failures_say_what_to_do_and_hide_keys() {
     let started = Instant::now();
     assert_eq!(
         Machine::new("running", refused, "").await.failure().await,
-        "the machine does not accept t3bruny's SSH key; install it again"
+        "the machine does not accept t3bruny's SSH key; if it was restored outside t3bruny, \
+         restore it again from t3bruny"
     );
     assert!(started.elapsed() < Duration::from_secs(5));
     let other = "echo 'bad key abx_secret' >&2; exit 255";
@@ -408,8 +409,8 @@ async fn openssh_refuses_a_host_key_that_is_not_the_pinned_one() {
     let identity = &machine.tunnel.identity;
     identity.public_key().await.unwrap();
 
-    let not_pinned = "the machine's SSH host key is not the one pinned for it; pin it again if \
-                      the machine was just restored";
+    let not_pinned = "the machine's SSH host key is not the one pinned for it; if it was \
+                      restored outside t3bruny, restore it again from t3bruny";
     assert_eq!(machine.failure().await, not_pinned, "nothing is pinned");
     assert_eq!(
         std::fs::read_to_string(cli.with_extension("args")).unwrap(),
@@ -427,6 +428,7 @@ async fn openssh_refuses_a_host_key_that_is_not_the_pinned_one() {
     identity.pin_host_keys(&machine.cli, &vm).await.unwrap();
     assert_eq!(
         machine.failure().await,
-        "the machine does not accept t3bruny's SSH key; install it again"
+        "the machine does not accept t3bruny's SSH key; if it was restored outside t3bruny, \
+         restore it again from t3bruny"
     );
 }

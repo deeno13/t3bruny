@@ -9,6 +9,8 @@ function redactSecrets(text: string): string {
     .replace(/(^|[^A-Za-z0-9_])_token=[^&#\s"')>\],;]*/g, "$1_token=[REDACTED]");
 }
 
+const counted = (count: number, noun: string) => `${count} ${count === 1 ? noun : `${noun}s`}`;
+
 function AddProject({ machine }: { machine: Machine }) {
   const bridge = useBridge();
   const [localPath, setLocalPath] = useState("");
@@ -59,7 +61,11 @@ function AddProject({ machine }: { machine: Machine }) {
           : "";
       const failedSummary =
         result.failedEnvFiles.length > 0 ? ` Failed: ${result.failedEnvFiles.join("; ")}.` : "";
-      setStatus(`Added ${result.projectName} at ${result.cwd}.${envSummary}${failedSummary}`);
+      const unpushed =
+        result.unpushedCommits > 0
+          ? ` Left out ${counted(result.unpushedCommits, "commit")} not pushed to origin.`
+          : "";
+      setStatus(`Added ${result.projectName} at ${result.cwd}.${unpushed}${envSummary}${failedSummary}`);
     } catch (reason) {
       setError(redactSecrets(String(reason)));
     } finally {
@@ -107,7 +113,10 @@ function AddProject({ machine }: { machine: Machine }) {
             <dt>Remote</dt>
             <dd>{preview.remoteUrl}</dd>
             <dt>Branch</dt>
-            <dd>{preview.branch}</dd>
+            <dd>
+              {preview.branch}
+              {preview.unpushedCommits > 0 && ` (${counted(preview.unpushedCommits, "commit")} not pushed)`}
+            </dd>
             <dt>Destination</dt>
             <dd>{preview.destinationPath}</dd>
             {preview.envFiles.length > 0 && (

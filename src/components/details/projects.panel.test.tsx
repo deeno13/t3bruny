@@ -43,6 +43,7 @@ describe("add project panel", () => {
       remoteUrl: "https://github.com/org/demo-app.git",
       branch: "main",
       pushed: true,
+      unpushedCommits: 3,
       destinationPath: "~/work/demo-app",
       envFiles: [".env", ".env.local"],
     });
@@ -54,7 +55,7 @@ describe("add project panel", () => {
 
     expect(inspectSpy).toHaveBeenCalledWith("/Users/me/demo-app");
     expect(await screen.findByText("https://github.com/org/demo-app.git")).toBeTruthy();
-    expect(screen.getByText("main")).toBeTruthy();
+    expect(screen.getByText("main (3 commits not pushed)")).toBeTruthy();
     expect(screen.getByText("~/work/demo-app")).toBeTruthy();
     expect(screen.getByText(".env, .env.local")).toBeTruthy();
   });
@@ -66,6 +67,7 @@ describe("add project panel", () => {
       projectName: "demo-app",
       remoteUrl: "https://github.com/org/demo-app.git",
       branch: "main",
+      unpushedCommits: 0,
       cwd: "~/work/demo-app",
       envFilesWritten: [],
       envLinesScrubbed: 0,
@@ -85,6 +87,7 @@ describe("add project panel", () => {
       projectName: "demo-app",
       remoteUrl: "https://github.com/org/demo-app.git",
       branch: "main",
+      unpushedCommits: 1,
       cwd: "~/work/demo-app",
       envFilesWritten: [".env"],
       envLinesScrubbed: 2,
@@ -98,7 +101,7 @@ describe("add project panel", () => {
 
     expect(addSpy).toHaveBeenNthCalledWith(2, "vm-calm-otter", "/Users/me/demo-app", true);
     expect((await screen.findByRole("status")).textContent).toBe(
-      "Added demo-app at ~/work/demo-app. Copied .env (2 scrubbed).",
+      "Added demo-app at ~/work/demo-app. Left out 1 commit not pushed to origin. Copied .env (2 scrubbed).",
     );
   });
 

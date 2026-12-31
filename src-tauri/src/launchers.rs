@@ -502,7 +502,7 @@ impl App {
     /// Ensures the Machine is running via explicit REST `resume` before returning its info.
     /// Skips `resume` when Bruny already reports `PowerState::Running`.
     async fn ensure_running_for_launch(
-        &self,
+        self: &Arc<Self>,
         vm_id: &str,
     ) -> Result<(Arc<BrunyRestClient>, Vm), LauncherError> {
         let client = self
@@ -515,7 +515,7 @@ impl App {
             .map_err(|e| LauncherError::Other(format!("{e:#}")))?;
         self.update_vm(vm_id, |known| *known = vm.clone());
         if vm.power_state() != PowerState::Running {
-            self.wake_machine(vm_id)
+            self.wake_without_t3(vm_id)
                 .await
                 .map_err(|e| LauncherError::Other(format!("{e:#}")))?;
         }
@@ -523,7 +523,10 @@ impl App {
     }
 
     /// Opens the Machine's Bruny Desktop dashboard page after explicitly waking it if needed.
-    pub async fn launch_bruny_desktop(&self, vm_id: &str) -> Result<String, LauncherError> {
+    pub async fn launch_bruny_desktop(
+        self: &Arc<Self>,
+        vm_id: &str,
+    ) -> Result<String, LauncherError> {
         let (client, vm) = self.ensure_running_for_launch(vm_id).await?;
         let url = desktop_url(&client.credentials().base_url, &vm.id);
         self.launchers.runner().open_url(&url).await?;
@@ -532,7 +535,7 @@ impl App {
 
     /// Opens the user's configured (or auto-detected) terminal running `bruny attach <machine>`
     /// after explicitly waking the Machine if needed.
-    pub async fn launch_terminal(&self, vm_id: &str) -> Result<(), LauncherError> {
+    pub async fn launch_terminal(self: &Arc<Self>, vm_id: &str) -> Result<(), LauncherError> {
         let cli = self
             .cli()
             .await
@@ -552,7 +555,7 @@ impl App {
     /// Runs `bruny ssh-config <machine>` (gated behind explicit one-time consent) and opens the
     /// Machine in Cursor or VS Code Remote-SSH after explicitly waking it if needed.
     pub async fn launch_ide(
-        &self,
+        self: &Arc<Self>,
         vm_id: &str,
         ide: Ide,
         grant_ssh_config_consent: bool,

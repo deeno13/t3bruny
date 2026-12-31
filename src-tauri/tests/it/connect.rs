@@ -249,7 +249,7 @@ fn wait_for_pid_file(path: &Path) -> i32 {
 }
 
 /// Fake `ssh` that forwards the `-L 127.0.0.1:<local>:...` port to `target_port` via Python3.
-fn tcp_forward_ssh_script(target_port: u16) -> String {
+pub(crate) fn tcp_forward_ssh_script(target_port: u16) -> String {
     format!(
         r#"while [ "$1" != -L ]; do shift; done
 spec="$2"
@@ -485,6 +485,104 @@ esac"#
     assert!(
         !rig_off.record().connect_enabled,
         "must clear connect_enabled when t3 status --json confirms off"
+    );
+}
+
+/// A `bruny` that runs the script it is given with `t3` as the Machine's T3 Code.
+fn machine_cli(dir: &Path, t3: &str) -> String {
+    fake_executable(&dir.join("home/.local/bin/t3"), t3);
+    // Not on every Mac.
+    fake_executable(&dir.join("bin/timeout"), "shift 3; exec \"$@\"");
+    let dir = dir.display();
+    format!(r#"HOME="{dir}/home" PATH="{dir}/bin:$PATH" exec sh -c "$5""#)
+}
+
+#[tokio::test]
+async fn what_t3_says_on_a_failure_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    // T3 Code explains itself on stdout, before the stack trace.
+    let expired = r#"case "$*" in *login*) ;; *) exit ;; esac
+echo "Open https://accounts.t3.codes/device?user_code=LATE-1"
+cat <<'LOG'
+[23:11:23.006] ERROR (#1): CloudCliAuthorizationTimeoutError: Timed out waiting for T3 Connect authorization.
+    at login (file:///home/worker/.t3/bin.mjs:12:34)
+    at file:///home/worker/.t3/bin.mjs:56:78 {
+  [cause]: Error: expired_token
+      at poll (file:///home/worker/.t3/bin.mjs:90:12)
+}
+LOG
+exit 1"#;
+    let cli = machine_cli(dir.path(), expired);
+    let rig = Rig::new("running", &cli, "exit 0").await;
+    let error = format!("{:#}", rig.app.enable_t3_connect(VM).await.unwrap_err());
+    assert_eq!(
+        error,
+        "the T3 Connect sign-in failed: Timed out waiting for T3 Connect authorization."
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let silent = r#"case "$*" in *login*) ;; *) exit ;; esac
+echo "Open https://accounts.t3.codes/device?user_code=LATE-2"
+exit 1"#;
+    let cli = machine_cli(dir.path(), silent);
+    let rig = Rig::new("running", &cli, "exit 0").await;
+    let error = format!("{:#}", rig.app.enable_t3_connect(VM).await.unwrap_err());
+    assert_eq!(error, "the T3 Connect sign-in failed: exit status: 1");
+
+    let dir = tempfile::tempdir().unwrap();
+    let not_installed = r#"echo "Restarting T3 Code"
+cat <<'LOG'
+[23:11:23.006] ERROR (#1): BootServiceInstallError: Could not set up the T3 Code background service.
+    at install (file:///home/worker/.t3/bin.mjs:12:34) {
+  [cause]: Error: EACCES: permission denied
+}
+LOG
+exit 1"#;
+    let cli = machine_cli(dir.path(), not_installed);
+    let rig = Rig::new("running", &cli, "exit 0").await;
+    let error = format!("{:#}", rig.app.disable_t3_connect(VM).await.unwrap_err());
+    assert_eq!(
+        error,
+        "failed to disable T3 Connect with --no-connect: \
+         Could not set up the T3 Code background service."
+    );
+}
+
+#[tokio::test]
+async fn the_token_of_a_machine_set_up_again_meanwhile_is_used() {
+    let (mock_t3_port, mock_t3) = start_mock_t3().await;
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let cli_script = format!(
+        r#"case "$*" in
+  *"connect login --headless"*)
+    echo "https://accounts.t3.codes/device?user_code=RENEW-1"
+    while [ ! -e "{}" ]; do sleep 0.02; done
+    ;;
+esac"#,
+        go.display()
+    );
+    let ssh = tcp_forward_ssh_script(mock_t3_port);
+    let rig = Rig::new("running", &cli_script, &ssh).await;
+    let app = rig.app.clone();
+    let task = tokio::spawn(async move { app.enable_t3_connect(VM).await });
+    until("the page to open", || {
+        rig.opened.0.lock().unwrap().len() == 1
+    })
+    .await;
+    rig.app
+        .store
+        .update(|state| {
+            let record = state.machines.get_mut(VM).unwrap();
+            record.proxy.upstream_token = Some("renewed".into());
+            Ok(())
+        })
+        .unwrap();
+    std::fs::write(go, "").unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(
+        *mock_t3.auth_headers.lock().unwrap(),
+        [Some("Bearer renewed".to_owned())]
     );
 }
 

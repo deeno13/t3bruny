@@ -2,7 +2,10 @@
 //! real local Git repositories, fake Transport, and an in-process fake upstream T3 Effect-RPC
 //! WebSocket server verifying `projectClone.start`, `subscribeProjectClones`, and `projects.writeFile`.
 
-use crate::support::{KEY, MockBruny, fake_cli, vm};
+use crate::connect::tcp_forward_ssh_script;
+use crate::provision::{DESKTOP, Desktop, NoTerminal, OLD};
+use crate::proxy_cache::A_LOOK;
+use crate::support::{KEY, MockBruny, fake_cli, fake_executable, until, vm};
 use async_trait::async_trait;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -17,12 +20,14 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use t3bruny_lib::app::App;
 use t3bruny_lib::bruny::AuthEnv;
 use t3bruny_lib::clock::FakeClock;
 use t3bruny_lib::contracts::{NoPoolLeaseGuard, Transport, TransportError, TunnelEndpoint};
 use t3bruny_lib::paths::AppPaths;
 use t3bruny_lib::projects::{ProjectError, inspect_local_repo};
+use tokio::sync::Semaphore;
 
 const UPSTREAM_TOKEN: &str = "upstream-secret-token";
 const VM_ID: &str = "vm-proj-1";
@@ -77,6 +82,9 @@ struct FakeUpstream {
     active_project_id: Arc<Mutex<String>>,
     clone_outcome: Arc<Mutex<Value>>,
     refuses_switch: Arc<Mutex<bool>>,
+    token: Arc<Mutex<String>>,
+    /// Closed, a clone does not end.
+    finish: Arc<Semaphore>,
 }
 
 impl FakeUpstream {
@@ -86,6 +94,8 @@ impl FakeUpstream {
             active_project_id: Arc::new(Mutex::new(String::new())),
             clone_outcome: Arc::new(Mutex::new(json!({ "phase": "done" }))),
             refuses_switch: Arc::default(),
+            token: Arc::new(Mutex::new(UPSTREAM_TOKEN.into())),
+            finish: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -98,6 +108,8 @@ impl FakeUpstream {
                 "error": error,
             }))),
             refuses_switch: Arc::default(),
+            token: Arc::new(Mutex::new(UPSTREAM_TOKEN.into())),
+            finish: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -106,6 +118,7 @@ impl FakeUpstream {
         let port = listener.local_addr().unwrap().port();
         let router = Router::new()
             .route("/ws", get(ws_handler))
+            .fallback(async || StatusCode::NOT_FOUND)
             .with_state(self.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         port
@@ -131,7 +144,7 @@ async fn ws_handler(
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok());
-    if auth != Some(&format!("Bearer {UPSTREAM_TOKEN}")) {
+    if auth != Some(&format!("Bearer {}", upstream.token.lock().unwrap())) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     upgrade.on_upgrade(move |socket| handle_rpc(upstream, socket))
@@ -173,6 +186,7 @@ async fn handle_rpc(upstream: FakeUpstream, mut socket: WebSocket) {
                 let _ = socket.send(Message::Text(reply.to_string().into())).await;
             }
             "subscribeProjectClones" => {
+                let _finish = upstream.finish.acquire().await.unwrap();
                 let active_project_id = upstream.active_project_id.lock().unwrap().clone();
                 let mut outcome = upstream.clone_outcome.lock().unwrap().clone();
                 outcome["projectId"] = json!(active_project_id);
@@ -245,6 +259,18 @@ async fn setup_app(
     register_managed: bool,
     port: u16,
 ) -> (tempfile::TempDir, Arc<App>) {
+    let (root, app, _) = app_of(bruny, status, register_managed);
+    app.lifecycle.set_transport(Arc::new(FakeTransport {
+        endpoint: TunnelEndpoint { port },
+    }));
+    (root, app)
+}
+
+fn app_of(
+    bruny: &MockBruny,
+    status: &str,
+    register_managed: bool,
+) -> (tempfile::TempDir, Arc<App>, Arc<FakeClock>) {
     let root = tempfile::tempdir().unwrap();
     let paths = AppPaths::under(root.path());
     fs::create_dir_all(paths.bruny_cli_config().parent().unwrap()).unwrap();
@@ -255,19 +281,17 @@ async fn setup_app(
     .unwrap();
     fake_cli(&root.path().join("bin"), "exit 0");
 
+    let clock = FakeClock::new(DateTime::UNIX_EPOCH);
     let app = App::new(
         paths,
         AuthEnv::default(),
-        FakeClock::new(DateTime::UNIX_EPOCH),
+        clock.clone(),
         Arc::new(NoPoolLeaseGuard),
         Box::new(|_, _| {}),
     )
     .unwrap();
 
     bruny.on(&format!("/v1/vms/{VM_ID}"), 200, vm(VM_ID, VM_NAME, status));
-    app.lifecycle.set_transport(Arc::new(FakeTransport {
-        endpoint: TunnelEndpoint { port },
-    }));
 
     if register_managed {
         app.store.add_machine(VM_ID, VM_NAME).unwrap();
@@ -280,7 +304,7 @@ async fn setup_app(
             .unwrap();
     }
 
-    (root, app)
+    (root, app, clock)
 }
 
 #[tokio::test]
@@ -335,6 +359,7 @@ async fn inspect_sanitizes_credentials_and_normalizes_ssh_origin() {
     assert!(!info.remote_url.contains("ghp_super_secret"));
     assert_eq!(info.branch, "main");
     assert!(info.pushed);
+    assert_eq!(info.unpushed_commits, 0);
     assert_eq!(info.destination_path, "~/work/demo-app");
     assert_eq!(info.env_files, vec![".env", ".env.local"]);
 
@@ -349,6 +374,227 @@ async fn inspect_sanitizes_credentials_and_normalizes_ssh_origin() {
     );
     let ssh_info = inspect_local_repo(&repo).await.unwrap();
     assert_eq!(ssh_info.remote_url, "https://gitlab.com/org/demo-app.git");
+}
+
+#[tokio::test]
+async fn commits_that_were_not_pushed_are_counted_and_do_not_stop_the_clone() {
+    let bruny = MockBruny::start().await;
+    let upstream = FakeUpstream::new_done();
+    let port = upstream.start().await;
+    let (root, app) = setup_app(&bruny, "running", true, port).await;
+    let repo = pushed_repo(root.path(), "ahead", "git@github.com:org/ahead.git");
+    for n in ["1", "2"] {
+        git(&repo, &["commit", "--allow-empty", "-m", n]);
+    }
+    assert_eq!(inspect_local_repo(&repo).await.unwrap().unpushed_commits, 2);
+    let added = app.add_project(VM_ID, &repo, false).await.unwrap();
+    assert_eq!(added.unpushed_commits, 2);
+}
+
+#[tokio::test]
+async fn only_a_folder_without_git_is_called_that() {
+    let root = tempfile::tempdir().unwrap();
+    let plain = root.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    let err = inspect_local_repo(&plain).await.unwrap_err();
+    assert!(matches!(err, ProjectError::NotGitRepo(_)), "got {err:?}");
+
+    let broken = init_repo(root.path(), "broken");
+    fs::write(broken.join(".git/config"), "[core\n").unwrap();
+    let err = inspect_local_repo(&broken).await.unwrap_err();
+    assert!(matches!(err, ProjectError::Git(_)), "got {err:?}");
+    let text = err.to_string();
+    assert!(
+        text.starts_with("Git could not read this folder: fatal: bad config line"),
+        "{text}"
+    );
+}
+
+/// An app that reaches `upstream` as it does a Machine, with the Machine's proxy up.
+async fn proxied(upstream: &FakeUpstream) -> (tempfile::TempDir, Arc<App>, Arc<FakeClock>) {
+    let port = upstream.start().await;
+    let bruny = MockBruny::start().await;
+    let (root, app, clock) = app_of(&bruny, "running", true);
+    let ssh = root.path().join("ssh");
+    fake_executable(&ssh, &tcp_forward_ssh_script(port));
+    app.transport.set_ssh_program(ssh);
+    app.store
+        .update(|state| {
+            state.machines.get_mut(VM_ID).unwrap().local_port = 0;
+            Ok(())
+        })
+        .unwrap();
+    app.proxies.start(VM_ID).await.unwrap();
+    (root, app, clock)
+}
+
+#[tokio::test]
+async fn the_tunnel_of_a_clone_outlasts_the_idle_teardown() {
+    let upstream = FakeUpstream::new_done();
+    let (root, app, clock) = proxied(&upstream).await;
+    let repo = pushed_repo(root.path(), "large", "git@github.com:org/large.git");
+    let closed = upstream.finish.acquire().await.unwrap();
+    let adding = tokio::spawn({
+        let app = app.clone();
+        async move { app.add_project(VM_ID, &repo, false).await }
+    });
+    until("the clone to start", || {
+        !upstream.calls_for("subscribeProjectClones").is_empty()
+    })
+    .await;
+
+    // T3 Code connects while it goes on, and is then left alone.
+    let machine = app.proxies.machine(VM_ID).unwrap();
+    machine.server(true).await.unwrap();
+    clock.advance(Duration::from_secs(600));
+    tokio::time::sleep(A_LOOK).await;
+    assert!(app.transport.tunnel_endpoint(VM_ID).is_some());
+
+    drop(closed);
+    adding.await.unwrap().unwrap();
+    assert!(
+        app.transport.tunnel_endpoint(VM_ID).is_some(),
+        "T3 Code uses it"
+    );
+    tokio::time::sleep(A_LOOK).await;
+    clock.advance(Duration::from_secs(600));
+    until("the teardown", || {
+        app.transport.tunnel_endpoint(VM_ID).is_none()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn add_project_closes_a_tunnel_nothing_else_uses() {
+    for (upstream, works) in [
+        (FakeUpstream::new_done(), true),
+        (FakeUpstream::new_failed("no space left"), false),
+    ] {
+        let (root, app, _) = proxied(&upstream).await;
+        let repo = pushed_repo(root.path(), "small", "git@github.com:org/small.git");
+        let added = app.add_project(VM_ID, &repo, false).await;
+        assert_eq!(added.is_ok(), works, "{added:?}");
+        assert_eq!(upstream.calls_for("subscribeProjectClones").len(), 1);
+        assert_eq!(app.transport.tunnel_endpoint(VM_ID), None);
+    }
+}
+
+#[tokio::test]
+async fn add_project_uses_the_token_that_waking_a_restored_machine_renews() {
+    let desktop = Desktop::new().await;
+    desktop.with_t3("vm-1", VM_NAME, DESKTOP, "env-1");
+    desktop.app.enable_t3_code("vm-1", false).await.unwrap();
+    // As a restore leaves it.
+    desktop
+        .app
+        .store
+        .update(|state| {
+            let record = state.machines.get_mut("vm-1").unwrap();
+            record.t3_server_version = None;
+            record.upstream_token = None;
+            Ok(())
+        })
+        .unwrap();
+    desktop.bruny.on("/v1/vms/vm-1/actions", 200, json!({}));
+    let paused = vm("vm-1", VM_NAME, "stopped");
+    desktop.bruny.then("/v1/vms/vm-1", 200, paused);
+    let upstream = FakeUpstream::new_done();
+    *upstream.token.lock().unwrap() = "token-2".into();
+    let port = upstream.start().await;
+    desktop.app.lifecycle.set_transport(Arc::new(FakeTransport {
+        endpoint: TunnelEndpoint { port },
+    }));
+
+    let root = tempfile::tempdir().unwrap();
+    let repo = pushed_repo(root.path(), "public", "git@github.com:org/public.git");
+    desktop.app.add_project("vm-1", &repo, false).await.unwrap();
+    assert_eq!(desktop.token("vm-1"), "token-2");
+}
+
+#[tokio::test]
+async fn add_project_waits_for_an_update_that_goes_on_in_the_background() {
+    let desktop = Desktop::new().await;
+    desktop.set_version(OLD);
+    let machine = desktop.with_t3("vm-1", VM_NAME, OLD, "env-1");
+    desktop.app.enable_t3_code("vm-1", false).await.unwrap();
+    // A restore, and a newer T3 Code Desktop.
+    desktop
+        .app
+        .store
+        .update(|state| {
+            let record = state.machines.get_mut("vm-1").unwrap();
+            record.t3_server_version = None;
+            record.upstream_token = None;
+            Ok(())
+        })
+        .unwrap();
+    desktop.set_version(DESKTOP);
+    machine.hold_downloads();
+    desktop.app.launchers.set_runner(Arc::new(NoTerminal));
+    desktop.bruny.on("/v1/vms/vm-1/actions", 200, json!({}));
+    let paused = vm("vm-1", VM_NAME, "stopped");
+    desktop.bruny.then("/v1/vms/vm-1", 200, paused);
+    let upstream = FakeUpstream::new_done();
+    *upstream.token.lock().unwrap() = "token-2".into();
+    let port = upstream.start().await;
+    desktop.app.lifecycle.set_transport(Arc::new(FakeTransport {
+        endpoint: TunnelEndpoint { port },
+    }));
+    let root = tempfile::tempdir().unwrap();
+    let repo = pushed_repo(root.path(), "public", "git@github.com:org/public.git");
+
+    desktop.app.launch_bruny_desktop("vm-1").await.unwrap();
+    until("the update to start", || {
+        let told = desktop.told.lock().unwrap();
+        told.last().unwrap()["machines"][0]["step"] == "installing"
+    })
+    .await;
+    let adding = tokio::spawn({
+        let app = desktop.app.clone();
+        async move { app.add_project("vm-1", &repo, false).await }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!adding.is_finished());
+
+    machine.write("go", "");
+    adding.await.unwrap().unwrap();
+    let version = desktop.record("vm-1").t3_server_version;
+    assert_eq!(version.as_deref(), Some(DESKTOP));
+}
+
+#[tokio::test]
+async fn add_project_does_not_wait_for_an_update_that_was_cut_off() {
+    let desktop = Desktop::new().await;
+    desktop.set_version(OLD);
+    let machine = desktop.with_t3("vm-1", VM_NAME, OLD, "env-1");
+    desktop.app.enable_t3_code("vm-1", false).await.unwrap();
+    desktop.set_version(DESKTOP);
+    machine.hold_downloads();
+    desktop.bruny.on("/v1/vms/vm-1/actions", 200, json!({}));
+    let upstream = FakeUpstream::new_done();
+    *upstream.token.lock().unwrap() = desktop.token("vm-1");
+    let port = upstream.start().await;
+    desktop.app.lifecycle.set_transport(Arc::new(FakeTransport {
+        endpoint: TunnelEndpoint { port },
+    }));
+    let root = tempfile::tempdir().unwrap();
+    let repo = pushed_repo(root.path(), "public", "git@github.com:org/public.git");
+    let told = || desktop.told.lock().unwrap().last().unwrap()["machines"][0].clone();
+
+    // As the proxy's wake is when T3 Code closes the connection that asked for it.
+    let waking = tokio::spawn({
+        let app = desktop.app.clone();
+        async move { app.wake_machine("vm-1").await }
+    });
+    until("the update to start", || told()["step"] == "installing").await;
+    waking.abort();
+    assert!(waking.await.unwrap_err().is_cancelled());
+    machine.write("go", "");
+
+    let adding = desktop.app.add_project("vm-1", &repo, false);
+    let added = tokio::time::timeout(Duration::from_secs(20), adding).await;
+    added.expect("nothing is under way").unwrap();
+    assert!(told()["error"].is_string(), "{}", told());
 }
 
 #[tokio::test]

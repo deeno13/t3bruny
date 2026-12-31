@@ -2,6 +2,7 @@
 //! with nothing but fakes and harmless tools.
 
 use crate::support::{KEY, MockBruny, fake_cli, fake_executable, until, vm};
+use async_trait::async_trait;
 use chrono::DateTime;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -12,11 +13,12 @@ use t3bruny_lib::bruny::{AuthEnv, Vm};
 use t3bruny_lib::catalog::StarterPackage;
 use t3bruny_lib::clock::FakeClock;
 use t3bruny_lib::contracts::NoPoolLeaseGuard;
+use t3bruny_lib::launchers::{LaunchSpec, LauncherError, LauncherRunner};
 use t3bruny_lib::paths::AppPaths;
 use t3bruny_lib::provision::NewMachine;
 use t3bruny_lib::store::MachineRecord;
 
-const OLD: &str = "0.1.17";
+pub(crate) const OLD: &str = "0.1.17";
 pub(crate) const DESKTOP: &str = "0.1.18-nightly.20261223.6670";
 const NEWER: &str = "0.1.18-nightly.20261224.10001";
 
@@ -101,7 +103,7 @@ pub(crate) struct Desktop {
     pub(crate) clock: Arc<FakeClock>,
     pub(crate) app: Arc<App>,
     /// What the UI was told of `provisioning`.
-    told: Arc<Mutex<Vec<Value>>>,
+    pub(crate) told: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Desktop {
@@ -140,7 +142,7 @@ impl Desktop {
         desktop
     }
 
-    fn set_version(&self, version: &str) {
+    pub(crate) fn set_version(&self, version: &str) {
         let t3 = AppPaths::under(self.root.path()).t3_desktop_cli();
         fake_executable(&t3, &format!("echo 't3 v{version}'"));
     }
@@ -257,6 +259,13 @@ impl Machine {
 
     pub(crate) fn work(&self) {
         self.write("shell", r#"{"threads":[{"id":"t","activeRunId":"run-1"}]}"#);
+    }
+
+    /// Downloads wait until the test writes `go`.
+    pub(crate) fn hold_downloads(&self) {
+        let wait = r#"case "$*" in *install.sh*)
+            while [ ! -e "$M/go" ]; do /bin/sleep 0.02; done ;; esac"#;
+        fake_executable(&self.dir.join("bin/curl"), &format!("{wait}\n{CURL}"));
     }
 
     fn rest(&self) {
@@ -494,6 +503,74 @@ async fn waking_updates_t3_once_no_agent_works_and_drops_recordings() {
     assert_eq!(record.environment_id.as_deref(), Some("env-1"));
     assert!(record.cache_stale && !recording.exists());
     assert_eq!(desktop.token("vm-1"), token);
+}
+
+pub(crate) struct NoTerminal;
+
+#[async_trait]
+impl LauncherRunner for NoTerminal {
+    async fn spawn(&self, _: LaunchSpec) -> Result<(), LauncherError> {
+        Ok(())
+    }
+
+    async fn open_url(&self, _: &str) -> Result<(), LauncherError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn what_does_not_use_t3_code_does_not_wait_for_its_update() {
+    let desktop = Desktop::new().await;
+    desktop.set_version(OLD);
+    let machine = desktop.with_t3("vm-1", "calm-otter", OLD, "env-1");
+    desktop.bruny.on("/v1/vms/vm-1/actions", 200, json!({}));
+    desktop.app.enable_t3_code("vm-1", false).await.unwrap();
+    let log = machine.read("log");
+    desktop.set_version(DESKTOP);
+    desktop.app.launchers.set_runner(Arc::new(NoTerminal));
+    machine.hold_downloads();
+    let local = tempfile::tempdir().unwrap();
+    std::fs::write(local.path().join("a.txt"), "x").unwrap();
+    let version = || desktop.record("vm-1").t3_server_version.unwrap();
+    let paused = || vm("vm-1", "calm-otter", "stopped");
+    let app = &desktop.app;
+
+    let use_it = async {
+        desktop.bruny.then("/v1/vms/vm-1", 200, paused());
+        app.launch_bruny_desktop("vm-1").await.unwrap();
+        // The update asks for the Machine too, and would take the answer meant for the push.
+        until("the update to start", || {
+            let told = desktop.told.lock().unwrap();
+            told.last().unwrap()["machines"][0]["step"] == "installing"
+        })
+        .await;
+        desktop.bruny.then("/v1/vms/vm-1", 200, paused());
+        let push = app.push_folder("vm-1", local.path(), Some("work/x"), &[], false);
+        push.await.unwrap();
+        desktop.bruny.then("/v1/vms/vm-1", 200, paused());
+        let pull = app.pull_folder("vm-1", "work/x/", local.path(), false);
+        pull.await.unwrap();
+    };
+    let done = tokio::time::timeout(Duration::from_secs(20), use_it).await;
+    done.expect("nothing should wait for the update");
+    assert_eq!(desktop.bruny.count("POST /v1/vms/vm-1/actions"), 3);
+    assert_eq!(version(), OLD);
+
+    machine.write("go", "");
+    until("the update", || version() == DESKTOP).await;
+    let update = machine.read("log")[log.len()..].to_owned();
+    assert_eq!(update.matches("restart\n").count(), 1, "{update}");
+
+    // A failed update is shown, though nothing waited for it.
+    desktop.set_version(NEWER);
+    fake_executable(&machine.dir.join("bin/curl"), "exit 22");
+    desktop.bruny.then("/v1/vms/vm-1", 200, paused());
+    app.launch_bruny_desktop("vm-1").await.unwrap();
+    until("the failure", || {
+        let told = desktop.told.lock().unwrap();
+        told.last().unwrap()["machines"][0]["error"].is_string()
+    })
+    .await;
 }
 
 #[tokio::test]

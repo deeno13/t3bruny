@@ -93,8 +93,23 @@ pub struct PauseFailure {
 }
 
 impl App {
-    /// Wakes a machine on the user's or an agent's demand; returns once it runs.
+    /// Wakes a machine on the user's or an agent's demand; returns once it runs and its T3 server
+    /// is brought up to date.
     pub async fn wake_machine(&self, vm_id: &str) -> Result<()> {
+        self.wake_until_running(vm_id).await?;
+        self.sync_t3_version_on_wake(vm_id).await;
+        Ok(())
+    }
+
+    /// `wake_machine` for what does not use T3 Code: its update goes on in the background.
+    pub(crate) async fn wake_without_t3(self: &Arc<Self>, vm_id: &str) -> Result<()> {
+        self.wake_until_running(vm_id).await?;
+        let (app, vm_id) = (self.clone(), vm_id.to_owned());
+        tokio::spawn(async move { app.sync_t3_version_on_wake(&vm_id).await });
+        Ok(())
+    }
+
+    async fn wake_until_running(&self, vm_id: &str) -> Result<()> {
         let client = self.signed_in().await?;
         match self
             .retrying(&client, false, || client.vm_action(vm_id, VmAction::Resume))
@@ -114,7 +129,6 @@ impl App {
         }
         self.wait_for(&client, vm_id, PowerState::Running).await?;
         self.restart_idle_timer(vm_id);
-        self.sync_t3_version_on_wake(vm_id).await;
         Ok(())
     }
 

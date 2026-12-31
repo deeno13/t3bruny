@@ -20,8 +20,8 @@ use thiserror::Error;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
-/// Timeout for a single `bruny push` invocation.
-const SYNC_TIMEOUT: Duration = Duration::from_secs(300);
+/// Long enough for a large folder on a slow link.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// How long a `bruny pull` may go on with nothing arriving. It has no limit in total, since it
 /// always downloads everything.
@@ -60,6 +60,8 @@ pub enum SyncError {
     InvalidPattern { pattern: String, message: String },
     #[error("could not stage files for sync: {0}")]
     Io(#[from] io::Error),
+    #[error("could not read \"{path}\": {source}. Exclude it or fix its permissions.")]
+    Stage { path: String, source: io::Error },
     #[error(
         "could not write \"{path}\": {source}. Before that, {written} files were written, {replaced} of them over local files."
     )]
@@ -435,7 +437,7 @@ pub fn stage_and_scan(
             stats.excluded_count += 1;
         } else {
             let dest = dir.path().join(file_name);
-            fs::copy(local_path, &dest)?;
+            fs::copy(local_path, &dest).map_err(|e| unreadable(local_path, rel, e))?;
             stats.file_count += 1;
         }
         (dir.path().to_path_buf(), dir.path().join(file_name))
@@ -470,7 +472,7 @@ fn copy_dir_filtered(
     matcher: &ExcludeMatcher,
     stats: &mut StageStats,
 ) -> Result<(), SyncError> {
-    let mut entries: Vec<_> = fs::read_dir(src_dir)?.collect::<Result<Vec<_>, _>>()?;
+    let mut entries = read_entries(src_dir, rel_dir)?;
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
@@ -481,7 +483,8 @@ fn copy_dir_filtered(
             continue;
         }
 
-        let file_type = entry.file_type()?;
+        let failed = |e| unreadable(&entry.path(), &rel_path, e);
+        let file_type = entry.file_type().map_err(failed)?;
         if file_type.is_symlink() {
             stats.skipped_symlinks += 1;
             tracing::debug!(path = %normalize_rel_path(&rel_path), "skipping symlink during sync staging");
@@ -493,11 +496,31 @@ fn copy_dir_filtered(
             fs::create_dir_all(&dst_path)?;
             copy_dir_filtered(&entry.path(), &rel_path, &dst_path, matcher, stats)?;
         } else if file_type.is_file() {
-            fs::copy(entry.path(), &dst_path)?;
+            fs::copy(entry.path(), &dst_path).map_err(failed)?;
             stats.file_count += 1;
         }
     }
     Ok(())
+}
+
+fn read_entries(dir: &Path, rel_dir: &Path) -> Result<Vec<fs::DirEntry>, SyncError> {
+    let entries = fs::read_dir(dir).and_then(|entries| entries.collect());
+    entries.map_err(|e| unreadable(dir, rel_dir, e))
+}
+
+/// Names what could not be read by its path in the sync root, or the root itself in full.
+fn unreadable(path: &Path, rel_path: &Path, source: io::Error) -> SyncError {
+    // It is the temporary folder that has no room, whichever file was next.
+    if source.kind() == io::ErrorKind::StorageFull {
+        return source.into();
+    }
+    let rel_path = normalize_rel_path(rel_path);
+    let path = if rel_path.is_empty() {
+        path.to_string_lossy().into_owned()
+    } else {
+        rel_path
+    };
+    SyncError::Stage { path, source }
 }
 
 /// Scans every regular file under `root` in deterministic order for the literal bytes `b"abx_"`.
@@ -506,16 +529,19 @@ pub fn scan_dir_for_secret(root: &Path) -> Result<(), SyncError> {
 }
 
 fn scan_dir_inner(dir: &Path, rel_dir: &Path) -> Result<(), SyncError> {
-    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    let mut entries = read_entries(dir, rel_dir)?;
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
         let name = entry.file_name();
         let rel_path = rel_dir.join(&name);
-        let file_type = entry.file_type()?;
+        let failed = |e| unreadable(&entry.path(), &rel_path, e);
+        let file_type = entry.file_type().map_err(failed)?;
         if file_type.is_dir() {
             scan_dir_inner(&entry.path(), &rel_path)?;
-        } else if file_type.is_file() && file_contains_secret_prefix(&entry.path())? {
+        } else if file_type.is_file()
+            && file_contains_secret_prefix(&entry.path()).map_err(failed)?
+        {
             return Err(SyncError::SecretBlocked {
                 relative_path: normalize_rel_path(&rel_path),
             });
@@ -554,6 +580,36 @@ fn with_trailing_separator(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(std::path::MAIN_SEPARATOR_STR);
     PathBuf::from(s)
+}
+
+/// The full path of a local folder or file as the user typed it, with `~` for the home folder.
+pub(crate) fn full_local_path(typed: &Path) -> Result<PathBuf, String> {
+    if typed.as_os_str().is_empty() {
+        return Err("Local path is required".into());
+    }
+    let path = match (typed.strip_prefix("~"), dirs::home_dir()) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => typed.to_owned(),
+    };
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "\"{}\" is not a full path. Start it with / or ~/.",
+            typed.display()
+        ))
+    }
+}
+
+fn push_failed(error: ProcessError) -> SyncError {
+    SyncError::Cli(match error {
+        ProcessError::TimedOut(limit) => format!(
+            "The push did not finish within {} minutes. Some files may already be on the Machine; \
+             push again to send the rest.",
+            limit.as_secs() / 60
+        ),
+        e => e.to_string(),
+    })
 }
 
 fn validate_vm_name(vm_name: &str) -> Result<&str, SyncError> {
@@ -626,9 +682,9 @@ pub async fn push_staged(
     }
 
     let cmd = cli.background_command("push", args);
-    let stdout = process::run(cmd, "", SYNC_TIMEOUT)
+    let stdout = process::run(cmd, "", PUSH_TIMEOUT)
         .await
-        .map_err(|e| SyncError::Cli(e.to_string()))?;
+        .map_err(push_failed)?;
 
     // Explicitly drop staged temp dir after transfer completes.
     let file_count = staged.file_count;
@@ -915,14 +971,15 @@ impl App {
     /// When `background` is false, wakes a Paused Machine explicitly via REST before pushing.
     /// When `background` is true, never wakes the Machine and always passes `--no-wake`.
     pub async fn push_folder(
-        &self,
+        self: &Arc<Self>,
         vm_id: &str,
         local_path: &Path,
         remote_path: Option<&str>,
         extra_excludes: &[String],
         background: bool,
     ) -> Result<PushResult, SyncError> {
-        let local_owned = local_path.to_owned();
+        let local_path = full_local_path(local_path).map_err(SyncError::InvalidInput)?;
+        let local_owned = local_path.clone();
         let remote_owned = remote_path.map(str::to_owned);
         let excludes_owned = extra_excludes.to_vec();
         // Stage and scan BEFORE touching Bruny REST or waking a Paused Machine.
@@ -966,7 +1023,7 @@ impl App {
         }
 
         if !background && vm.power_state() != PowerState::Running {
-            self.wake_machine(vm_id)
+            self.wake_without_t3(vm_id)
                 .await
                 .map_err(|e| SyncError::App(format!("{e:#}")))?;
         }
@@ -978,9 +1035,9 @@ impl App {
         }
 
         let cmd = cli.background_command("push", args);
-        let stdout = process::run(cmd, "", SYNC_TIMEOUT)
+        let stdout = process::run(cmd, "", PUSH_TIMEOUT)
             .await
-            .map_err(|e| SyncError::Cli(e.to_string()))?;
+            .map_err(push_failed)?;
 
         let file_count = staged.file_count;
         let excluded_count = staged.excluded_count;
@@ -1002,7 +1059,7 @@ impl App {
     /// When `background` is false, wakes a Paused Machine explicitly via REST before pulling.
     /// When `background` is true, never wakes the Machine and always passes `--no-wake`.
     pub async fn pull_folder(
-        &self,
+        self: &Arc<Self>,
         vm_id: &str,
         remote_path: &str,
         local_path: &Path,
@@ -1042,7 +1099,7 @@ impl App {
     }
 
     async fn pull_staged(
-        &self,
+        self: &Arc<Self>,
         vm_id: &str,
         remote_path: &str,
         local_path: &Path,
@@ -1050,14 +1107,7 @@ impl App {
         stopped: &mut oneshot::Receiver<()>,
     ) -> Result<StagedPull, SyncError> {
         let remote = pull_source(remote_path)?;
-        if local_path.as_os_str().is_empty() {
-            return Err(SyncError::InvalidInput("Local path is required".into()));
-        }
-        if local_path.to_string_lossy().starts_with('-') {
-            return Err(SyncError::InvalidInput(
-                "Local path cannot start with '-'".into(),
-            ));
-        }
+        let local_path = full_local_path(local_path).map_err(SyncError::InvalidInput)?;
 
         let cli = self
             .cli()
@@ -1073,7 +1123,7 @@ impl App {
             .map_err(|e| SyncError::App(format!("{e:#}")))?;
 
         if !background && vm.power_state() != PowerState::Running {
-            self.wake_machine(vm_id)
+            self.wake_without_t3(vm_id)
                 .await
                 .map_err(|e| SyncError::App(format!("{e:#}")))?;
         }
@@ -1083,7 +1133,7 @@ impl App {
         tokio::select! {
             biased;
             _ = stopped => Err(SyncError::Cancelled),
-            staged = pull_with_cli(&cli, &vm.name, &remote, local_path, folders) => staged,
+            staged = pull_with_cli(&cli, &vm.name, &remote, &local_path, folders) => staged,
         }
     }
 
@@ -1239,6 +1289,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_path_is_made_full_or_refused() {
+        let full = |typed: &str| full_local_path(Path::new(typed));
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(full("~"), Ok(home.clone()));
+        assert_eq!(full("~/Projects/out"), Ok(home.join("Projects/out")));
+        assert_eq!(full("/tmp/~/out"), Ok("/tmp/~/out".into()));
+        for typed in ["Projects/out", "./out", "~worker/out", "-out", ""] {
+            assert!(full(typed).is_err(), "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_push_that_takes_too_long_says_what_to_do() {
+        let late = push_failed(ProcessError::TimedOut(PUSH_TIMEOUT)).to_string();
+        assert!(late.contains("within 60 minutes"), "{late}");
+        assert!(late.contains("push again to send the rest"), "{late}");
+    }
 
     #[test]
     fn default_excludes_match_top_level_and_nested_paths() {

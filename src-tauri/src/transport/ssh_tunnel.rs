@@ -325,12 +325,14 @@ async fn read_stderr(stderr: ChildStderr) -> String {
 
 fn explain(stderr: &str) -> String {
     if stderr.contains("Host key verification failed") {
-        return "the machine's SSH host key is not the one pinned for it; pin it again if the \
-                machine was just restored"
+        return "the machine's SSH host key is not the one pinned for it; if it was restored \
+                outside t3bruny, restore it again from t3bruny"
             .into();
     }
     if stderr.contains("Permission denied") {
-        return "the machine does not accept t3bruny's SSH key; install it again".into();
+        return "the machine does not accept t3bruny's SSH key; if it was restored outside \
+                t3bruny, restore it again from t3bruny"
+            .into();
     }
     match stderr.trim() {
         "" => "ssh exited without saying why".into(),

@@ -4,6 +4,8 @@ use crate::provision::{DESKTOP, Desktop};
 use crate::support::{forked, page, until, vm};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use t3bruny_lib::contracts::{Transport, TransportError, TunnelEndpoint};
@@ -281,6 +283,37 @@ async fn a_restore_drops_what_was_known_and_the_next_wake_checks_again() {
     assert_eq!(record.environment_id.as_deref(), Some("env-1"));
     assert_eq!(desktop.token("vm-1"), "token-2");
     assert!(desktop.known_hosts().starts_with("t3bruny-vm-1 "));
+}
+
+#[tokio::test]
+async fn a_refused_restore_keeps_the_cached_chats() {
+    let (desktop, _, recording) = managed("stopped").await;
+    std::fs::write(desktop.root.path().join("restore-fails"), "").unwrap();
+
+    let failed = desktop.app.restore_snapshot("vm-1", "gone", true).await;
+
+    assert!(failed.unwrap_err().to_string().contains("no such snapshot"));
+    assert!(recording.exists());
+    // The refusal could be of a restore Bruny did begin, so the next wake still checks everything.
+    let record = desktop.record("vm-1");
+    assert!(record.cache_stale);
+    assert_eq!(record.t3_server_version, None);
+    assert_eq!(record.upstream_token, None);
+}
+
+#[tokio::test]
+async fn a_restore_that_worked_is_no_failure_when_the_cached_chats_stay() {
+    let (desktop, _, recording) = managed("stopped").await;
+    let folder = recording.parent().unwrap();
+    std::fs::set_permissions(folder, Permissions::from_mode(0o555)).unwrap();
+
+    let restored = desktop.app.restore_snapshot("vm-1", "snap-1", true).await;
+
+    std::fs::set_permissions(folder, Permissions::from_mode(0o755)).unwrap();
+    restored.unwrap();
+    assert!(recording.exists());
+    // So the next wake tries again.
+    assert_eq!(desktop.record("vm-1").t3_server_version, None);
 }
 
 #[tokio::test]

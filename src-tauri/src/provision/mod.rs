@@ -24,6 +24,7 @@ use std::time::Duration;
 use version::Target;
 
 const DESKTOP_TIMEOUT: Duration = Duration::from_secs(20);
+const SETUP_POLL: Duration = Duration::from_millis(250);
 
 /// What a machine being set up is at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -61,6 +62,29 @@ pub struct Provisioning {
     machines: Mutex<BTreeMap<String, Progress>>,
     /// Held from looking for a T3 identity's double until the identity is saved.
     identity: tokio::sync::Mutex<()>,
+}
+
+fn is_under_way(machines: &BTreeMap<String, Progress>, vm_id: &str) -> bool {
+    machines.get(vm_id).is_some_and(|p| p.error.is_none())
+}
+
+/// Ends a setup that was given up before it finished, such as when T3 Code closes the connection
+/// that woke the machine.
+struct SetupGuard<'a> {
+    app: &'a App,
+    vm_id: &'a str,
+}
+
+impl Drop for SetupGuard<'_> {
+    fn drop(&mut self) {
+        let mut machines = self.app.provisioning.machines.lock().unwrap();
+        if let Some(progress) = machines.get_mut(self.vm_id) {
+            progress.error = Some("T3 Code setup was interrupted. Try again.".into());
+        }
+        drop(machines);
+        self.app
+            .emit("provisioning", &self.app.known_provisioning());
+    }
 }
 
 impl App {
@@ -131,7 +155,7 @@ impl App {
     ) -> Result<()> {
         {
             let mut machines = self.provisioning.machines.lock().unwrap();
-            if machines.get(vm_id).is_some_and(|p| p.error.is_none()) {
+            if is_under_way(&machines, vm_id) {
                 bail!("T3 Code is already being set up on this Machine");
             }
             let progress = Progress {
@@ -141,8 +165,10 @@ impl App {
             };
             machines.insert(vm_id.to_owned(), progress);
         }
+        let guard = SetupGuard { app: self, vm_id };
         self.emit("provisioning", &self.known_provisioning());
         let result = work.await;
+        std::mem::forget(guard);
         {
             let mut machines = self.provisioning.machines.lock().unwrap();
             match &result {
@@ -156,6 +182,13 @@ impl App {
         }
         self.emit("provisioning", &self.known_provisioning());
         result
+    }
+
+    /// Returns once T3 Code is not being set up on a machine, whether or not that worked.
+    pub(crate) async fn wait_for_t3_setup(&self, vm_id: &str) {
+        while is_under_way(&self.provisioning.machines.lock().unwrap(), vm_id) {
+            tokio::time::sleep(SETUP_POLL).await;
+        }
     }
 
     fn at_step(&self, vm_id: &str, step: Step) {

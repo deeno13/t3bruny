@@ -9,7 +9,7 @@ use crate::bruny::PowerState;
 use crate::contracts::{Transport, TransportError};
 use crate::process;
 use crate::proxy::upstream;
-use crate::sync::scrub_env_content;
+use crate::sync::{full_local_path, scrub_env_content};
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::json;
@@ -45,6 +45,8 @@ pub enum ProjectError {
         "No 'origin' remote found. Add an origin remote and push your branch before adding this project to a Machine."
     )]
     MissingOrigin,
+    #[error("Git could not read this folder: {}", process::redact(.0))]
+    Git(String),
     #[error("{0}")]
     InvalidRemote(String),
     #[error(
@@ -89,6 +91,8 @@ pub struct LocalProject {
     pub remote_url: String,
     pub branch: String,
     pub pushed: bool,
+    /// Commits of `branch` that `origin` does not have, so a clone will not either.
+    pub unpushed_commits: usize,
     pub destination_path: String,
     /// `.env` and `.env.*` filenames discovered in the local repository root.
     pub env_files: Vec<String>,
@@ -102,6 +106,7 @@ pub struct AddProjectResult {
     pub project_name: String,
     pub remote_url: String,
     pub branch: String,
+    pub unpushed_commits: usize,
     pub cwd: String,
     pub env_files_written: Vec<String>,
     pub env_lines_scrubbed: usize,
@@ -293,7 +298,9 @@ pub fn prepare_env_files(
 
 async fn run_git(repo: &Path, args: &[&str]) -> Result<String, process::ProcessError> {
     let mut cmd = process::command("git");
+    // The errors that are told apart are in English.
     cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
         .arg("-C")
         .arg(repo)
         .args(args);
@@ -308,6 +315,16 @@ async fn is_branch_pushed_to_origin(repo: &Path, branch: &str) -> bool {
         .is_ok()
 }
 
+/// As of the last fetch or push. Only shown, so a failed count is no reason to stop.
+async fn count_unpushed_commits(repo: &Path, branch: &str) -> usize {
+    let range = format!("refs/remotes/origin/{branch}..HEAD");
+    let counted = run_git(repo, &["rev-list", "--count", &range]).await;
+    counted
+        .ok()
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// Inspects a local Git repository, returning its sanitized HTTPS remote, active branch,
 /// destination path (`~/work/<project>`), and discovered `.env` filenames.
 /// Returns a clear actionable error if `origin` is missing, HEAD is detached, or the active
@@ -318,6 +335,7 @@ pub async fn inspect_local_repo(local_path: &Path) -> Result<LocalProject, Proje
             "Local repository path is required.".into(),
         ));
     }
+    let local_path = &*full_local_path(local_path).map_err(ProjectError::InvalidInput)?;
     let meta = fs::metadata(local_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ProjectError::InvalidInput(format!(
@@ -337,14 +355,22 @@ pub async fn inspect_local_repo(local_path: &Path) -> Result<LocalProject, Proje
 
     let inside = run_git(local_path, &["rev-parse", "--is-inside-work-tree"])
         .await
-        .map_err(|_| ProjectError::NotGitRepo(local_path.display().to_string()))?;
+        .map_err(|e| match e.to_string() {
+            e if e.contains("not a git repository") => {
+                ProjectError::NotGitRepo(local_path.display().to_string())
+            }
+            e => ProjectError::Git(e),
+        })?;
     if inside.trim() != "true" {
         return Err(ProjectError::NotGitRepo(local_path.display().to_string()));
     }
 
     let raw_origin = run_git(local_path, &["remote", "get-url", "origin"])
         .await
-        .map_err(|_| ProjectError::MissingOrigin)?;
+        .map_err(|e| match e.to_string() {
+            e if e.contains("No such remote") => ProjectError::MissingOrigin,
+            e => ProjectError::Git(e),
+        })?;
     let remote_url = sanitize_remote_url(&raw_origin)?;
     let project_name = project_name_from_url(&remote_url, local_path)?;
 
@@ -360,6 +386,7 @@ pub async fn inspect_local_repo(local_path: &Path) -> Result<LocalProject, Proje
     if !is_branch_pushed_to_origin(local_path, &branch).await {
         return Err(ProjectError::UnpushedBranch { branch });
     }
+    let unpushed_commits = count_unpushed_commits(local_path, &branch).await;
 
     let dir_owned = local_path.to_owned();
     let env_files = tokio::task::spawn_blocking(move || discover_env_files(&dir_owned))
@@ -372,6 +399,7 @@ pub async fn inspect_local_repo(local_path: &Path) -> Result<LocalProject, Proje
         remote_url,
         branch,
         pushed: true,
+        unpushed_commits,
         env_files,
     })
 }
@@ -497,6 +525,7 @@ pub async fn clone_and_write_env(
         project_name: project.project_name.clone(),
         remote_url: project.remote_url.clone(),
         branch: project.branch.clone(),
+        unpushed_commits: project.unpushed_commits,
         cwd,
         env_files_written,
         env_lines_scrubbed,
@@ -539,11 +568,15 @@ impl App {
         include_env_files: bool,
     ) -> Result<AddProjectResult, ProjectError> {
         let project = inspect_local_repo(local_path).await?;
-        let record = self
-            .store
-            .read(|state| state.machines.get(vm_id).cloned())
-            .ok_or(ProjectError::NotT3Managed)?;
-        let upstream_token = record.proxy.upstream_token.ok_or(ProjectError::NotPaired)?;
+        let local_path = &*full_local_path(local_path).map_err(ProjectError::InvalidInput)?;
+        let upstream_token = || {
+            let record = self
+                .store
+                .read(|state| state.machines.get(vm_id).cloned())
+                .ok_or(ProjectError::NotT3Managed)?;
+            record.proxy.upstream_token.ok_or(ProjectError::NotPaired)
+        };
+        upstream_token()?;
 
         let client = self
             .signed_in()
@@ -559,19 +592,27 @@ impl App {
                 .map_err(|e| ProjectError::App(format!("{e:#}")))?;
         }
 
-        let transport: std::sync::Arc<dyn Transport> = self
-            .lifecycle
-            .transport()
-            .unwrap_or_else(|| self.transport.clone());
-        let endpoint = transport.ensure_tunnel(vm_id).await.map_err(|e| match e {
-            TransportError::NotRunning => {
-                ProjectError::Transport("the Machine is not running".into())
-            }
-            TransportError::Failed(err) => ProjectError::Transport(format!("{err:#}")),
-        })?;
+        // An update that a wake left in the background restarts T3 Code, which ends a clone.
+        self.wait_for_t3_setup(vm_id).await;
 
-        let server = upstream::Server::new(endpoint, upstream_token);
-        clone_and_write_env(&server, &vm.name, local_path, &project, include_env_files).await
+        // The first wake after a restore issues a new one.
+        let upstream_token = upstream_token()?;
+        self.with_own_tunnel(vm_id, async {
+            let transport: std::sync::Arc<dyn Transport> = self
+                .lifecycle
+                .transport()
+                .unwrap_or_else(|| self.transport.clone());
+            let endpoint = transport.ensure_tunnel(vm_id).await.map_err(|e| match e {
+                TransportError::NotRunning => {
+                    ProjectError::Transport("the Machine is not running".into())
+                }
+                TransportError::Failed(err) => ProjectError::Transport(format!("{err:#}")),
+            })?;
+
+            let server = upstream::Server::new(endpoint, upstream_token);
+            clone_and_write_env(&server, &vm.name, local_path, &project, include_env_files).await
+        })
+        .await
     }
 }
 
