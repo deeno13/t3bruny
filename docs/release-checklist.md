@@ -16,8 +16,14 @@ CI must be green on the commit you tag:
 
 ## Before Making the Repository Public (blocks 0.1.0)
 
-- [ ] **CI on GitHub-hosted runners:** Every job in `ci.yml` and `release.yml` asks for a self-hosted runner. Move them to GitHub-hosted labels first (and install Node.js and Bun there), or CI and the release build will wait forever once the runners are gone.
-- [ ] **No self-hosted runner on a public repo:** Remove every runner under **Settings > Actions > Runners**, and the `workflow_job` webhook that wakes the Agent37 one. Taking the labels out of the workflows isn't enough: a fork's pull request can put them back.
+- [ ] **Check the workflows.** Confirm that CI and Release select GitHub-hosted runners whenever the repository is public. Check that the Rust and frontend jobs pass on the final revision.
+- [ ] **Disconnect private infrastructure.** Remove every runner under **Settings > Actions > Runners**, remove the Agent37 `workflow_job` wake webhook, and revoke repository access for the Bruny Runners app if granted. Verify the runner list is empty. A fork can change workflow labels in a pull request.
+- [ ] **Review what will become public.** Check all branches, Git history, issue and pull request discussions, attachments, and Actions logs and artifacts for credentials and personal details. Resolve any findings before changing visibility.
+
+## Immediately After Making the Repository Public
+
+- [ ] Enable private vulnerability reporting in **Settings > Security** and check that the reporting link in [SECURITY.md](../SECURITY.md) works.
+- [ ] Verify the first public CI run uses GitHub-hosted macOS and Ubuntu machines. Run the Release dry run again to verify packaging on a clean hosted Mac.
 
 ## Before Publishing the Draft Release
 

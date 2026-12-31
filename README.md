@@ -6,6 +6,8 @@ An **unofficial** macOS menu bar app for [Bruny](https://bruny.dev) cloud sandbo
 
 ## Install
 
+Until the first release is available, [build from source](#build-from-source). For a published release, follow these steps.
+
 1. From the [Releases page](https://github.com/deeno13/t3bruny/releases), download the `.dmg` and `SHA256SUMS` into the same folder.
 2. In that folder, check the download. It should print `OK` for the `.dmg`.
 
