@@ -4,7 +4,6 @@
 
 use super::cache::{Capture, CaptureManifest, request_key};
 use super::machine::ProxyMachine;
-use super::phase::ProxyPhase;
 use super::threads;
 use super::turns;
 use super::upstream::Server;
@@ -50,8 +49,8 @@ pub(super) async fn supervise(m: Arc<ProxyMachine>) {
         look.tick().await;
         m.observe_power().await;
         if !m.gate.is_live() {
-            let lost = m.phase() == ProxyPhase::CachedWhileRunning && !m.gate.is_resting();
-            if std::mem::take(&mut was_live) && lost {
+            // Rests after a pause by this app and Idle Tunnel Teardown, which capture it first.
+            if std::mem::take(&mut was_live) && !m.gate.is_resting() {
                 // Its last Capture was not made to be the last.
                 m.set_stale(true);
             }
@@ -84,11 +83,11 @@ impl ProxyMachine {
     /// When a message asked for the wake it is still owed. `None` once Bruny answered, the machine
     /// was woken or paused since, or `RETRY_WAKE` is over.
     pub(super) fn wake_asked_at(&self) -> Option<DateTime<Utc>> {
+        let asked_at = self.gate.wake_asked_at()?;
         let paused_at = self.record().and_then(|r| r.paused_at);
-        self.gate.wake_asked_at().filter(|asked_at| {
-            self.clock().now() - *asked_at < RETRY_WAKE
-                && paused_at.is_none_or(|paused_at| paused_at < *asked_at)
-        })
+        let is_owed = self.clock().now() - asked_at < RETRY_WAKE
+            && paused_at.is_none_or(|paused_at| paused_at < asked_at);
+        is_owed.then_some(asked_at)
     }
 
     /// Whether an agent works on the machine. Until T3 was asked, one may.
@@ -168,6 +167,14 @@ impl ProxyMachine {
         self.capture().await
     }
 
+    /// Bruny did not take the pause that `capture_before_pause` was for: the machine goes on past
+    /// that Capture, and T3 Code may see it again.
+    pub fn pause_failed(&self) {
+        if self.gate.stop_resting() {
+            self.set_stale(true);
+        }
+    }
+
     /// Captures the machine anew for a person, waking it if need be.
     pub async fn refresh(&self) -> Result<()> {
         let reached = self.server(true).await;
@@ -178,13 +185,18 @@ impl ProxyMachine {
     /// Records the machine's T3 state: the whole shell, and every chat worth keeping. A chat that
     /// could not be read in time is left out, so that opening it asks the machine.
     pub(super) async fn capture(&self) -> Result<CaptureManifest> {
-        let _capturing = self.capturing.lock().await;
+        let budget = self.clock().sleep(BUDGET);
+        tokio::pin!(budget);
+        // The wait counts too, as it does for the pause pipeline.
+        let _capturing = tokio::select! {
+            biased;
+            capturing = self.capturing.lock() => capturing,
+            () = &mut budget => anyhow::bail!("another Capture took too long"),
+        };
         let endpoint = self.context.transport.tunnel_endpoint(&self.vm_id);
         let endpoint = endpoint.context("no tunnel is open")?;
         let token = self.upstream_token().map_err(|e| anyhow::anyhow!("{e}"))?;
         let server = &Server { endpoint, token };
-        let budget = self.clock().sleep(BUDGET);
-        tokio::pin!(budget);
 
         let head = async {
             let descriptor = self.identify(server).await?;

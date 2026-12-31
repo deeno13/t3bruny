@@ -211,7 +211,25 @@ async fn a_tunnel_that_closes_without_a_capture_leaves_a_stale_one() {
         proxy.machine.refresh().await.unwrap();
         assert!(!is_stale(&proxy));
     };
-    tokio::join!(failed, broken);
+    let paused = async {
+        let (proxy, _client) = Proxy::live().await;
+        proxy.pause().await;
+        until("the mark", || is_stale(&proxy)).await;
+        assert!(proxy.machine.shows_stale());
+        assert_eq!(proxy.vm.wakes(), 0);
+    };
+    tokio::join!(failed, broken, paused);
+}
+
+#[tokio::test]
+async fn a_paired_machine_with_nothing_cached_shows_as_stale() {
+    let (proxy, _client) = browsed().await;
+    std::fs::remove_dir_all(proxy.recordings()).unwrap();
+    assert!(!proxy.machine.shows_stale());
+    set(&proxy.store, |record| record.cache_stale = true);
+    assert!(proxy.machine.shows_stale());
+    set(&proxy.store, |record| record.proxy.client_tokens.clear());
+    assert!(!proxy.machine.shows_stale(), "T3 Code does not show it");
 }
 
 #[tokio::test]

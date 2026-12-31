@@ -458,8 +458,10 @@ impl ProxyRuntime for Weak<App> {
     }
 
     fn power_state(&self, vm_id: &str) -> Option<PowerState> {
-        let vms = self.upgrade()?.cached_vms();
-        Some(vms.iter().find(|vm| vm.id == vm_id)?.power_state())
+        let app = self.upgrade()?;
+        let fleet = app.fleet.lock().unwrap();
+        let vm = fleet.vms.iter().find(|vm| vm.id == vm_id);
+        vm.map(Vm::power_state)
     }
 
     fn has_active_turn(&self, vm_id: &str) -> bool {

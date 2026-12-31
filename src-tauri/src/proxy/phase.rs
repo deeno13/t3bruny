@@ -151,6 +151,13 @@ impl PhaseGate {
         }
     }
 
+    /// Lets the machine be reached again unasked. False: it is live already.
+    pub fn stop_resting(&self) -> bool {
+        let mut state = self.state();
+        state.resting = false;
+        !self.is_live()
+    }
+
     /// Rests unless the machine was used since `idle_since`.
     pub fn rest_if_idle(&self, idle_since: DateTime<Utc>) -> bool {
         let mut state = self.state();

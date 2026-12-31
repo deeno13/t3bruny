@@ -50,7 +50,7 @@ function T3Access({ machine }: { machine: Machine }) {
       ))}
       {cacheStale && (
         <div>
-          <span className="stale">Cached · may be stale</span>
+          <span className="stale">{latestThread ? "Cached · may be stale" : "No chats cached yet"}</span>
           <button type="button" disabled={busy !== null} onClick={() => run("refresh", bridge.wakeAndRefresh(id))}>
             {busy === "refresh" ? "Refreshing…" : "Wake & Refresh"}
           </button>

@@ -281,12 +281,13 @@ fn invariant_5_servers_bind_strictly_to_loopback() {
     let proxy_raw = fs::read_to_string(repo_root().join("src-tauri/src/proxy/mod.rs")).unwrap();
     let proxy_src = production_source(&proxy_raw);
     assert!(
-        proxy_src.contains("127.0.0.1") || proxy_src.contains("Ipv4Addr::LOCALHOST"),
+        proxy_src.contains("TcpListener::bind((Ipv4Addr::LOCALHOST, port))"),
         "proxy must bind strictly to 127.0.0.1"
     );
-    assert!(
-        !proxy_src.contains("0.0.0.0"),
-        "proxy must never bind to 0.0.0.0"
+    assert_eq!(
+        proxy_src.matches("TcpListener::bind(").count(),
+        1,
+        "proxy must listen nowhere else"
     );
 
     let mcp_raw = fs::read_to_string(repo_root().join("src-tauri/src/mcp/mod.rs")).unwrap();

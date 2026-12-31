@@ -63,6 +63,8 @@ const CLIENT_TOKEN_TTL: TimeDelta = TimeDelta::days(3650);
 const DESCRIPTOR_REFRESH: Duration = Duration::from_millis(1500);
 /// With none seen yet, as long as T3 Code waits (10s), less a margin.
 const FIRST_DESCRIPTOR: Duration = Duration::from_secs(8);
+/// How long a snapshot that a Capture may answer waits for the machine. T3 Code gives a chat 6s.
+const SNAPSHOT_REFRESH: Duration = Duration::from_secs(3);
 /// T3's largest request: a 100 MB file into the preview browser.
 const MAX_BODY: usize = 128 * 1024 * 1024;
 
@@ -369,6 +371,17 @@ enum Credential {
     Url,
 }
 
+/// The machine's server for a snapshot, waking nothing. With a Capture to answer instead, it is
+/// not waited for longer than `SNAPSHOT_REFRESH`.
+async fn look(m: &Arc<ProxyMachine>) -> Result<Server, Unreachable> {
+    let reached = m.server_apart(false);
+    if !m.has_capture() {
+        return reached.await;
+    }
+    let reached = tokio::time::timeout(SNAPSHOT_REFRESH, reached).await;
+    reached.unwrap_or_else(|_| Err(Unreachable::Failed("it did not answer in time".into())))
+}
+
 /// The HTTP shell snapshot T3 Code starts with: as captured unless the machine is live.
 async fn shell_snapshot(
     State(m): M,
@@ -378,7 +391,7 @@ async fn shell_snapshot(
     if !m.is_client(req.headers()) {
         return unauthorized();
     }
-    let asleep = match m.server(false).await {
+    let asleep = match look(&m).await {
         Ok(_) => {
             let (parts, body) = req.into_parts();
             return forward(m, parts, body).await;
@@ -407,7 +420,7 @@ async fn thread_snapshot(
         return unauthorized();
     }
     let flags = ThreadFlags::from_query(&query);
-    let reached = m.server(false).await;
+    let reached = look(&m).await;
     if let Err(asleep) = reached {
         let Some(capture) = m.recordings.capture() else {
             return asleep.into_response();
@@ -535,7 +548,7 @@ async fn relay(m: &Arc<ProxyMachine>, parts: Parts, body: Body, route: Relay) ->
         e.downcast_ref()
             .is_some_and(|e: &reqwest::Error| e.is_connect())
     };
-    let server = match m.server(route.wake).await {
+    let server = match m.server_apart(route.wake).await {
         Ok(server) => server,
         Err(e) => return e.into_response(),
     };
@@ -547,7 +560,7 @@ async fn relay(m: &Arc<ProxyMachine>, parts: Parts, body: Body, route: Relay) ->
     let mut answer = send(server).await;
     // The tunnel has just closed: nothing reached the machine, so once more through a new one.
     if answer.as_ref().is_err_and(unsent) {
-        answer = match m.server(route.wake).await {
+        answer = match m.server_apart(route.wake).await {
             Ok(server) => send(server).await,
             Err(e) => return e.into_response(),
         };

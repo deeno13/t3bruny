@@ -174,6 +174,8 @@ impl Rig {
             .update(|state| {
                 let record = state.machines.get_mut(VM).unwrap();
                 record.proxy.upstream_token = Some(UPSTREAM_TOKEN.to_owned());
+                // Any free one: the first real one may be taken.
+                record.local_port = 0;
                 Ok(())
             })
             .unwrap();

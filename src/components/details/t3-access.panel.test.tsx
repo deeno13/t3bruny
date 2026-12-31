@@ -20,7 +20,7 @@ const openDetails = async (bridge: ReturnType<typeof createMockBridge>) => {
 
 describe("T3 access panel", () => {
   it("says that the cache may be stale until it is refreshed", async () => {
-    const bridge = managed({ cacheStale: true });
+    const bridge = managed({ cacheStale: true, latestThread: "t1" });
     const refresh = vi.spyOn(bridge, "wakeAndRefresh");
     await renderApp(bridge);
     const row = await screen.findByRole("button", { name: /calm-otter/ });
@@ -34,8 +34,17 @@ describe("T3 access panel", () => {
     expect(screen.queryByRole("button", { name: "Wake & Refresh" })).toBeNull();
   });
 
+  it("says that no chat is cached", async () => {
+    await renderApp(managed({ cacheStale: true, latestThread: null }));
+    const row = await screen.findByRole("button", { name: /calm-otter/ });
+    expect(row.textContent).toContain("No chats cached");
+    await userEvent.click(row);
+    expect(screen.getByText("No chats cached yet")).toBeTruthy();
+    expect(button("Wake & Refresh")).toBeTruthy();
+  });
+
   it("shows why a refresh failed and keeps the badge", async () => {
-    const bridge = managed({ cacheStale: true });
+    const bridge = managed({ cacheStale: true, latestThread: "t1" });
     bridge.wakeAndRefresh = () => Promise.reject("The machine could not wake: no capacity");
     await openDetails(bridge);
     await userEvent.click(button("Wake & Refresh"));

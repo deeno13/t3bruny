@@ -52,6 +52,9 @@ pub struct ProxyMachine {
     connecting: tokio::sync::Mutex<()>,
     /// Whether the machine is being woken, which can take a minute.
     waking: watch::Sender<bool>,
+    /// How many wakes failed or were ruled out by a pause, and why the last one was. An attempt
+    /// begun before that wakes nothing any more.
+    failed_wakes: Mutex<(u64, String)>,
     /// Held during a Capture.
     pub(super) capturing: tokio::sync::Mutex<()>,
     stopped: watch::Sender<bool>,
@@ -97,6 +100,7 @@ impl ProxyMachine {
             context,
             connecting: Default::default(),
             waking: watch::Sender::new(false),
+            failed_wakes: Mutex::default(),
             capturing: Default::default(),
             stopped: watch::Sender::new(false),
         }))
@@ -114,6 +118,10 @@ impl ProxyMachine {
     pub fn manifest(&self) -> Option<CaptureManifest> {
         let manifest = |capture: &super::cache::Capture| capture.manifest.clone();
         self.recordings.with(|r| r.capture.as_ref().map(manifest))
+    }
+
+    pub(super) fn has_capture(&self) -> bool {
+        self.recordings.with(|r| r.capture.is_some())
     }
 
     /// The chat last active when the machine was captured, leaving out those of subagents.
@@ -169,10 +177,24 @@ impl ProxyMachine {
     /// Every message queued for the machine is there before this answers.
     pub async fn server(&self, wake: bool) -> Result<Server, Unreachable> {
         let reach = if wake { Reach::Wake } else { Reach::Look };
-        self.reach(reach).await
+        self.reach(reach, self.failed_wakes()).await
     }
 
-    pub(super) async fn reach(&self, reach: Reach) -> Result<Server, Unreachable> {
+    /// `server` in a task of its own, for a request that may be given up: that must not end a wake
+    /// halfway.
+    pub(super) async fn server_apart(self: &Arc<Self>, wake: bool) -> Result<Server, Unreachable> {
+        let m = self.clone();
+        let reached = tokio::spawn(async move { m.server(wake).await }).await;
+        reached.unwrap_or_else(|e| Err(Unreachable::Failed(e.to_string())))
+    }
+
+    /// `server` for a request that came when `failed_before` wakes had failed: once more did, it
+    /// starts none.
+    pub(super) async fn reach(
+        &self,
+        reach: Reach,
+        failed_before: u64,
+    ) -> Result<Server, Unreachable> {
         self.observe_power().await;
         if self.gate.is_live() {
             match self.tunnel().await {
@@ -190,7 +212,7 @@ impl ProxyMachine {
         if rests || reach != Reach::Wake && self.is_known_asleep() {
             return Err(Unreachable::Asleep);
         }
-        self.reconnect(reach == Reach::Wake).await
+        self.reconnect(reach == Reach::Wake, failed_before).await
     }
 
     /// The tunnel to the machine's T3 server, opened if need be. Never wakes the machine.
@@ -219,29 +241,56 @@ impl ProxyMachine {
         token.ok_or_else(|| Unreachable::Failed("T3 Code is not set up on this machine yet".into()))
     }
 
-    /// Reaches the machine and goes live, waking it first if `wake`.
-    pub(super) async fn reconnect(&self, wake: bool) -> Result<Server, Unreachable> {
+    pub(super) fn failed_wakes(&self) -> u64 {
+        self.failed_wakes.lock().unwrap().0
+    }
+
+    fn wake_failed(&self, why: &str) {
+        let mut failed = self.failed_wakes.lock().unwrap();
+        *failed = (failed.0 + 1, why.to_owned());
+    }
+
+    /// Reaches the machine and goes live, waking it first if `wake`, unless more than
+    /// `failed_before` wakes failed by then.
+    async fn reconnect(&self, wake: bool, failed_before: u64) -> Result<Server, Unreachable> {
         let mut waking = self.waking.subscribe();
-        let _connecting = tokio::select! {
+        let connecting = tokio::select! {
             connecting = self.connecting.lock() => connecting,
             // What may not wake the machine does not wait for a wake either.
             _ = waking.wait_for(|waking| *waking), if !wake => return Err(Unreachable::Asleep),
         };
-        self.reach_alone(wake).await
+        self.reach_alone(connecting, wake, failed_before).await
     }
 
     /// Tries again to deliver the queued messages, waking the machine if one is still owed that.
     pub(super) async fn retry_queue(&self) -> Result<(), Unreachable> {
         // An attempt under way delivers them too, and may be the one Bruny refuses.
-        let Ok(_connecting) = self.connecting.try_lock() else {
+        let Ok(connecting) = self.connecting.try_lock() else {
             return Ok(());
         };
+        let failed_before = self.failed_wakes();
         let wake = self.wake_asked_at().is_some();
-        self.reach_alone(wake).await.map(|_| ())
+        let reached = self.reach_alone(connecting, wake, failed_before).await;
+        reached.map(|_| ())
     }
 
     /// `reconnect` for a caller that holds `connecting`.
-    async fn reach_alone(&self, wake: bool) -> Result<Server, Unreachable> {
+    async fn reach_alone(
+        &self,
+        connecting: tokio::sync::MutexGuard<'_, ()>,
+        wake: bool,
+        failed_before: u64,
+    ) -> Result<Server, Unreachable> {
+        let reached = self.tunnel_or_wake(wake, failed_before).await;
+        drop(connecting);
+        if matches!(reached, Err(Unreachable::WakeFailed(_))) {
+            // Only now do its messages count as waiting.
+            self.context.runtime.queue_changed();
+        }
+        reached
+    }
+
+    async fn tunnel_or_wake(&self, wake: bool, failed_before: u64) -> Result<Server, Unreachable> {
         if self.gate.is_live() {
             return self.tunnel().await;
         }
@@ -250,7 +299,7 @@ impl ProxyMachine {
             self.close_tunnel().await;
         }
         let server = match self.tunnel().await {
-            Err(Unreachable::Asleep) if wake => self.wake().await?,
+            Err(Unreachable::Asleep) if wake => self.wake(failed_before).await?,
             Err(Unreachable::Asleep) => {
                 self.gate.found_asleep();
                 return Err(Unreachable::Asleep);
@@ -261,7 +310,7 @@ impl ProxyMachine {
         Ok(server)
     }
 
-    async fn wake(&self) -> Result<Server, Unreachable> {
+    async fn wake(&self, failed_before: u64) -> Result<Server, Unreachable> {
         /// Resets the flag even if the request that wakes the machine is given up.
         struct Waking<'a>(&'a watch::Sender<bool>);
         impl Drop for Waking<'_> {
@@ -269,6 +318,14 @@ impl ProxyMachine {
                 self.0.send_replace(false);
             }
         }
+        let (failed, why) = self.failed_wakes.lock().unwrap().clone();
+        if failed != failed_before {
+            return Err(Unreachable::WakeFailed(why));
+        }
+        let fail = |why: String| {
+            self.wake_failed(&why);
+            Unreachable::WakeFailed(why)
+        };
         self.waking.send_replace(true);
         let _waking = Waking(&self.waking);
         tracing::info!("waking {} for T3 Code", self.vm_id);
@@ -276,9 +333,9 @@ impl ProxyMachine {
         if !woken.as_ref().is_err_and(is_unanswered) {
             self.gate.wake_answered();
         }
-        woken.map_err(|e| Unreachable::WakeFailed(redact(&format!("{e:#}"))))?;
+        woken.map_err(|e| fail(redact(&format!("{e:#}"))))?;
         self.tunnel().await.map_err(|e| match e {
-            Unreachable::Asleep => Unreachable::WakeFailed("it stopped again".into()),
+            Unreachable::Asleep => fail("it stopped again".into()),
             e => e,
         })
     }
@@ -340,9 +397,11 @@ impl ProxyMachine {
         self.queue.undelivered(waiting)
     }
 
-    /// The machine is being paused on purpose: a message sent before that no longer wakes it.
+    /// The machine is being paused on purpose: no message sent and no attempt begun before
+    /// that wakes it any more.
     pub fn forget_wake(&self) {
         self.gate.wake_answered();
+        self.wake_failed("it was paused meanwhile");
     }
 
     pub fn dismiss_message(&self, id: &str) -> Result<()> {
@@ -410,6 +469,15 @@ impl ProxyMachine {
             self.changed();
             Action(self.clone())
         })
+    }
+
+    /// The connection to the server at `endpoint` broke: the machine is not live any more, unless
+    /// it was reached through another tunnel since.
+    pub(super) fn lost_through(&self, endpoint: TunnelEndpoint) {
+        let current = self.context.transport.tunnel_endpoint(&self.vm_id);
+        if current.is_none_or(|current| current == endpoint) {
+            self.gate.lost();
+        }
     }
 
     /// Keeps the tunnel open for work of the app's own, live or not, until the answer is dropped.

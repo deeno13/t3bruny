@@ -4,6 +4,7 @@
 use crate::support::{KEY, MockBruny, fake_cli, fake_executable, until, vm};
 use async_trait::async_trait;
 use chrono::DateTime;
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -429,6 +430,20 @@ async fn a_paused_machine_is_neither_woken_nor_touched() {
         json!("calm-otter is not running")
     );
     assert!(desktop.app.store.read(|state| state.machines.is_empty()));
+}
+
+#[tokio::test]
+async fn a_setup_given_up_halfway_can_be_tried_again() {
+    let desktop = Desktop::new().await;
+    desktop.plain("vm-1", "calm-otter");
+    let setup = desktop.app.enable_t3_code("vm-1", false);
+    assert!(setup.now_or_never().is_none(), "dropped at its first wait");
+    let told = desktop.told.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        told["machines"][0]["error"],
+        json!("T3 Code setup was interrupted. Try again.")
+    );
+    desktop.app.enable_t3_code("vm-1", false).await.unwrap();
 }
 
 #[tokio::test]

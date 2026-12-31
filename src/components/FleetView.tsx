@@ -65,7 +65,9 @@ export function FleetView({ fleet, onOpen, onNew, onSettings }: Props) {
                   {machine.undelivered.length > 0 ? (
                     <span className="stale destructive">Message not delivered</span>
                   ) : (
-                    machine.cacheStale && <span className="stale">May be stale</span>
+                    machine.cacheStale && (
+                      <span className="stale">{machine.latestThread ? "May be stale" : "No chats cached"}</span>
+                    )
                   )}
                   <PowerBadge machine={machine} />
                 </button>

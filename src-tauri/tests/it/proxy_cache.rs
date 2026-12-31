@@ -1,7 +1,8 @@
 //! The real proxy over a machine that is left alone, captured and Paused.
 
+use crate::connect::tcp_forward_ssh_script;
 use crate::lifecycle::{Desktop, PAUSE};
-use crate::support::until;
+use crate::support::{self, fake_executable, page, until};
 use async_trait::async_trait;
 use axum::extract::ws::{Message as ServerMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
@@ -12,9 +13,9 @@ use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use t3bruny_lib::bruny::{BrunyApiError, PowerState};
 use t3bruny_lib::clock::{Clock, FakeClock};
@@ -30,6 +31,8 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 pub const VM: &str = "vm-1";
 const TOKEN: &str = "client-token";
 const ASSET: &str = "/api/assets/tok/a.png";
+/// What its T3 server leaves unanswered.
+const UNANSWERED: &str = "projects.searchContents";
 /// Long enough for the proxy to have looked at the machine again.
 pub const A_LOOK: Duration = Duration::from_millis(1300);
 
@@ -50,6 +53,15 @@ pub struct Machine {
     bruny_down: AtomicBool,
     /// The connection to Bruny breaks as it is asked for a wake.
     wake_lost: AtomicBool,
+    /// Bruny does not say whether it runs, nor that it can't.
+    stalls: AtomicBool,
+    /// How many commands get lost, the last of them with the connection.
+    loses: AtomicUsize,
+    /// Its T3 server never sends a chat.
+    chats_hang: AtomicBool,
+    /// Its proxy, and the messages that showed as undelivered when the app was last told of them.
+    proxy: OnceLock<Weak<ProxyMachine>>,
+    shown: Mutex<Vec<UndeliveredMessage>>,
     /// Its T3 server answers no Capture.
     pub captures_fail: AtomicBool,
     /// It takes no token that was issued to a linked server.
@@ -68,15 +80,21 @@ impl Machine {
         let machine = Arc::new(Self::default());
         machine.set_power(PowerState::Running);
         machine.set_row(json!({"status": "idle"}));
+        machine.listen().await;
+        machine
+    }
+
+    /// Has the next tunnel lead to another port.
+    async fn listen(self: &Arc<Self>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        machine.port.store(port.into(), Ordering::SeqCst);
+        self.port.store(port.into(), Ordering::SeqCst);
         let router = Router::new()
             .route("/ws", get(rpc))
+            .route("/api/preview/tunnel", get(echo))
             .fallback(plain)
-            .with_state(machine.clone());
+            .with_state(self.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        machine
     }
 
     pub fn set_power(&self, power: PowerState) {
@@ -99,6 +117,12 @@ impl Machine {
 
     pub fn count(&self, what: &str) -> usize {
         self.log().iter().filter(|line| *line == what).count()
+    }
+
+    /// The commands it got, in order.
+    fn dispatched(&self) -> Vec<String> {
+        let log = self.log().into_iter();
+        log.filter(|line| line.starts_with("dispatch")).collect()
     }
 
     pub fn wakes(&self) -> usize {
@@ -134,6 +158,9 @@ async fn plain(State(m): State<Arc<Machine>>, req: Request) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
         "/api/orchestration/shell" => Json(shell(&m.row.lock().unwrap())).into_response(),
+        "/api/orchestration/threads/t1/bounded" if m.chats_hang.load(Ordering::SeqCst) => {
+            std::future::pending().await
+        }
         "/api/orchestration/threads/t1/bounded" => Json(chat("t1")).into_response(),
         "/api/orchestration/threads/t2/bounded" => Json(chat("t2")).into_response(),
         "/oauth/mcp/token" => {
@@ -175,6 +202,14 @@ async fn mcp(m: Arc<Machine>, req: Request) -> Response {
     (renewed, Json(json!({"host": host}))).into_response()
 }
 
+async fn echo(upgrade: WebSocketUpgrade) -> Response {
+    upgrade.on_upgrade(|mut socket| async move {
+        while let Some(Ok(msg)) = socket.recv().await {
+            let _ = socket.send(msg).await;
+        }
+    })
+}
+
 async fn rpc(State(m): State<Arc<Machine>>, upgrade: WebSocketUpgrade) -> Response {
     upgrade.on_upgrade(move |socket| answer_rpc(m, socket))
 }
@@ -207,6 +242,12 @@ async fn answer_rpc(m: Arc<Machine>, mut socket: WebSocket) {
                 chunk(json!([{"tasks": []}]))
             }
             "assets.createUrl" => exit(json!({"relativeUrl": ASSET})),
+            "orchestration.dispatchCommand" if m.loses.load(Ordering::SeqCst) > 0 => {
+                if m.loses.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    return;
+                }
+                continue;
+            }
             "orchestration.dispatchCommand" => {
                 let command = &msg["payload"]["commandId"];
                 m.note(format!("dispatch {command}"));
@@ -219,6 +260,7 @@ async fn answer_rpc(m: Arc<Machine>, mut socket: WebSocket) {
                     exit(json!({"sequence": 41}))
                 }
             }
+            UNANSWERED => continue,
             tag => {
                 m.note(tag);
                 exit(json!({"tag": tag}))
@@ -240,6 +282,9 @@ async fn no_network() -> anyhow::Error {
 #[async_trait]
 impl Transport for Machine {
     async fn ensure_tunnel(&self, vm_id: &str) -> Result<TunnelEndpoint, TransportError> {
+        while self.stalls.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         if self.bruny_down.load(Ordering::SeqCst) {
             self.note("no answer");
             return Err(no_network().await.into());
@@ -300,6 +345,12 @@ impl ProxyRuntime for Machine {
         self.set_power(PowerState::Running);
         Ok(())
     }
+
+    fn queue_changed(&self) {
+        if let Some(proxy) = self.proxy.get().and_then(Weak::upgrade) {
+            *self.shown.lock().unwrap() = proxy.undelivered();
+        }
+    }
 }
 
 /// What `machine`'s proxy needs of the app, already paired with T3 Code.
@@ -345,6 +396,7 @@ impl Proxy {
         let clock = FakeClock::new(DateTime::UNIX_EPOCH);
         let context = context(&vm, store.clone(), clock.clone(), root.path());
         let machine = ProxyMachine::new(VM, context.clone()).unwrap();
+        vm.proxy.set(Arc::downgrade(&machine)).unwrap();
         let (port, _) = serve(machine.clone(), 0).await.unwrap();
         Self {
             vm,
@@ -412,6 +464,10 @@ impl Proxy {
         assert_eq!(client.next().await["exit"]["_tag"], "Success");
         until("its own attempts", || proxy.vm.count("no answer") == 3).await;
         (proxy, client)
+    }
+
+    pub fn recordings(&self) -> PathBuf {
+        self.context.paths.recordings_dir(VM)
     }
 
     /// Lets the proxy look at the machine again after `secs`.
@@ -550,6 +606,24 @@ async fn an_action_starts_the_grace_period_again() {
 }
 
 #[tokio::test]
+async fn a_new_preview_tunnel_in_use_starts_the_grace_period_again() {
+    let (proxy, _client) = Proxy::live().await;
+    let ticket = proxy.ticket("media").await;
+    let tunnel = format!("/api/preview/tunnel?port=5173&wsTicket={ticket}");
+    let mut page = proxy.open(&tunnel).await.unwrap();
+    // One left open goes on sending, which counts only once.
+    for step in [179, 90, 89] {
+        proxy.clock.advance(Duration::from_secs(step));
+        page.send(Message::text("GET /")).await.unwrap();
+        assert_eq!(page.next().await.unwrap().unwrap().to_string(), "GET /");
+        tokio::time::sleep(A_LOOK).await;
+        assert_eq!(proxy.vm.count("close tunnel"), 0);
+    }
+    proxy.clock.advance(Duration::from_secs(1));
+    until("the teardown", || proxy.vm.count("close tunnel") == 1).await;
+}
+
+#[tokio::test]
 async fn an_agent_at_work_keeps_the_tunnel_open_until_it_waits_for_a_person() {
     let (proxy, _client) = Proxy::live().await;
     let turn = |request: Value| json!({"status": "running", "activeRunId": "r1", "pendingRuntimeRequest": request});
@@ -651,6 +725,43 @@ async fn recordings_answer_without_the_machine_while_it_runs_and_while_it_is_pau
 }
 
 #[tokio::test]
+async fn recordings_answer_while_a_running_machine_cannot_be_reached() {
+    let (proxy, first) = Proxy::live().await;
+    drop(first);
+    proxy.vm.unreachable.store(true, Ordering::SeqCst);
+    proxy.vm.stalls.store(true, Ordering::SeqCst);
+    let get = |target: &'static str| {
+        let answer = tokio::time::timeout(Duration::from_secs(8), proxy.json(target));
+        async { answer.await.expect("the Capture in time") }
+    };
+    let (shell, thread) = tokio::join!(
+        get("/api/orchestration/shell"),
+        get("/api/orchestration/threads/t1/bounded"),
+    );
+    assert_eq!(shell["threads"][0]["id"], "t1");
+    assert_eq!(thread, chat("t1"));
+
+    // The tunnel broke, and the next one takes its time.
+    proxy.vm.stalls.store(false, Ordering::SeqCst);
+    until("the loss", || {
+        proxy.machine.phase() == ProxyPhase::CachedWhileRunning
+    })
+    .await;
+    proxy.vm.stalls.store(true, Ordering::SeqCst);
+    proxy.vm.unreachable.store(false, Ordering::SeqCst);
+    let mut client = proxy.connect().await;
+    client
+        .request(1, "orchestration.subscribeShell", json!({}))
+        .await;
+    assert_eq!(client.next().await["values"][0]["snapshot"], shell);
+    client.assert_silent().await;
+    assert_eq!(proxy.vm.count("open tunnel"), 1);
+    proxy.vm.stalls.store(false, Ordering::SeqCst);
+    client.assert_closes_to_reconnect().await;
+    assert_eq!(proxy.vm.wakes(), 0);
+}
+
+#[tokio::test]
 async fn messages_outlast_a_failed_wake_and_arrive_once_in_order_before_the_reconnect() {
     let (proxy, mut client) = Proxy::paused().await;
     proxy.vm.wake_fails.store(true, Ordering::SeqCst);
@@ -661,6 +772,10 @@ async fn messages_outlast_a_failed_wake_and_arrive_once_in_order_before_the_reco
         assert_eq!(accepted["exit"]["value"], json!({"sequence": 40}));
     }
     until("the failed wake", || proxy.vm.wakes() > 0).await;
+    until("the app to be told", || {
+        proxy.vm.shown.lock().unwrap().len() == 2
+    })
+    .await;
     tokio::time::sleep(A_LOOK).await;
     client.assert_silent().await;
     assert_eq!(proxy.vm.count("open tunnel"), 1, "only before the teardown");
@@ -668,11 +783,7 @@ async fn messages_outlast_a_failed_wake_and_arrive_once_in_order_before_the_reco
     // Woken elsewhere.
     proxy.vm.set_power(PowerState::Running);
     client.assert_closes_to_reconnect().await;
-    let dispatched = || {
-        let log = proxy.vm.log().into_iter();
-        log.filter(|line| line.starts_with("dispatch"))
-            .collect::<Vec<_>>()
-    };
+    let dispatched = || proxy.vm.dispatched();
     let expected = [r#"dispatch "first""#, r#"dispatch "second""#];
     assert_eq!(dispatched(), expected);
 
@@ -711,11 +822,7 @@ async fn a_refused_message_is_kept_and_the_next_one_delivered() {
     }
     client.assert_closes_to_reconnect().await;
 
-    let dispatched = || {
-        let log = proxy.vm.log().into_iter();
-        log.filter(|line| line.starts_with("dispatch"))
-            .collect::<Vec<_>>()
-    };
+    let dispatched = || proxy.vm.dispatched();
     let expected = ["refused-visit", "refused", "second"].map(|id| format!("dispatch {id:?}"));
     assert_eq!(dispatched(), expected);
     let refused = [UndeliveredMessage {
@@ -766,12 +873,13 @@ async fn a_wake_bruny_refused_is_not_tried_again() {
         proxy.after(30).await;
         assert_eq!(proxy.vm.wakes(), 1);
     }
-    let waiting = UndeliveredMessage {
+    let waiting = [UndeliveredMessage {
         id: "hello".into(),
         text: "do hello".into(),
         reason: None,
-    };
-    assert_eq!(proxy.machine.undelivered(), [waiting]);
+    }];
+    assert_eq!(proxy.machine.undelivered(), waiting);
+    assert_eq!(*proxy.vm.shown.lock().unwrap(), waiting);
 
     // Woken elsewhere.
     proxy.vm.set_power(PowerState::Running);
@@ -792,6 +900,75 @@ async fn a_message_to_a_running_machine_never_undoes_a_later_pause() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     proxy.pause().await;
     proxy.after(30).await;
+    assert_eq!(proxy.vm.wakes(), 0);
+    assert_eq!(proxy.machine.undelivered().len(), 1);
+}
+
+#[tokio::test]
+async fn messages_lost_with_their_connection_are_sent_again_in_order() {
+    let (proxy, mut client) = Proxy::live().await;
+    let messages = ["first", "second", "third", "fourth", "fifth"];
+    proxy.vm.loses.store(messages.len(), Ordering::SeqCst);
+    for (id, command) in (10..).zip(messages) {
+        client.message(id, command).await;
+    }
+    for id in 10..15 {
+        let accepted = client.next().await;
+        assert_eq!(accepted["requestId"], id);
+        assert_eq!(accepted["exit"]["_tag"], "Success");
+    }
+    client.assert_closes_to_reconnect().await;
+    let expected = messages.map(|id| format!("dispatch {id:?}"));
+    assert_eq!(proxy.vm.dispatched(), expected);
+    assert_eq!((proxy.vm.wakes(), proxy.machine.undelivered()), (0, vec![]));
+
+    // The chat that the message is for may not be there.
+    let mut client = proxy.connect().await;
+    client.request(1, "subscribeServerConfig", json!({})).await;
+    client.next().await;
+    proxy.vm.loses.store(2, Ordering::SeqCst);
+    let create = json!({"type": "thread.create", "commandId": "create"});
+    client
+        .request(20, "orchestration.dispatchCommand", create)
+        .await;
+    client.message(21, "into it").await;
+    for id in [20, 21] {
+        let failed = client.next().await;
+        assert_eq!(failed["requestId"], id);
+        assert_eq!(failed["exit"]["_tag"], "Failure");
+    }
+    client.assert_closes_to_reconnect().await;
+    assert_eq!(proxy.vm.dispatched(), expected);
+}
+
+#[tokio::test]
+async fn a_lost_message_goes_through_the_tunnel_that_another_socket_opened_since() {
+    let (proxy, mut client) = Proxy::live().await;
+    proxy.vm.listen().await;
+    let mut other = proxy.connect().await;
+    other.request(1, "subscribeServerConfig", json!({})).await;
+    assert_eq!(other.next().await["requestId"], 1);
+    proxy.vm.loses.store(1, Ordering::SeqCst);
+    client.message(10, "hello").await;
+    let answer = client.next().await;
+    assert_eq!(answer["exit"]["value"]["sequence"], 41, "the machine's own");
+    client.assert_closes_to_reconnect().await;
+    assert_eq!(proxy.vm.dispatched(), [r#"dispatch "hello""#]);
+    tokio::time::sleep(A_LOOK).await;
+    other.assert_silent().await;
+    assert_eq!(proxy.machine.phase(), ProxyPhase::LiveConnected);
+}
+
+#[tokio::test]
+async fn a_message_lost_as_the_machine_was_paused_elsewhere_waits_for_a_wake() {
+    let (proxy, mut client) = Proxy::live().await;
+    proxy.vm.stopped_unreported.store(true, Ordering::SeqCst);
+    proxy.vm.loses.store(1, Ordering::SeqCst);
+    client.message(10, "hello").await;
+    assert_eq!(client.next().await["exit"]["_tag"], "Success");
+    proxy.pause().await;
+    proxy.after(30).await;
+    client.assert_silent().await;
     assert_eq!(proxy.vm.wakes(), 0);
     assert_eq!(proxy.machine.undelivered().len(), 1);
 }
@@ -872,6 +1049,111 @@ async fn what_only_the_machine_can_answer_wakes_it_and_then_t3_code_reconnects()
     assert_eq!(proxy.json(chat_2).await, chat("t2"));
     assert_eq!(proxy.vm.wakes(), 1);
     client.assert_closes_to_reconnect().await;
+}
+
+#[tokio::test]
+async fn a_wake_goes_on_when_t3_code_drops_the_request_it_is_for() {
+    let dropped = ["bounded", "voice"].map(|request| async move {
+        let (proxy, _client) = Proxy::paused().await;
+        proxy.vm.wake_takes.store(500, Ordering::SeqCst);
+        let ticket = proxy.ticket("media").await;
+        let voice = format!("/ws/voice?wsTicket={ticket}");
+        let request = async {
+            match request {
+                "bounded" => drop(proxy.json("/api/orchestration/threads/t2/bounded").await),
+                _ => drop(proxy.open(&voice).await),
+            }
+        };
+        let dropped = tokio::time::timeout(Duration::from_millis(200), request).await;
+        assert!(dropped.is_err() && proxy.vm.wakes() == 1);
+        until("the wake", || {
+            proxy.machine.phase() == ProxyPhase::LiveConnected
+        })
+        .await;
+        assert_eq!(proxy.vm.wakes(), 1);
+    });
+    futures_util::future::join_all(dropped).await;
+}
+
+#[tokio::test]
+async fn a_request_that_waited_for_a_wake_that_failed_starts_none_of_its_own() {
+    let (proxy, mut client) = Proxy::paused().await;
+    proxy.vm.wake_fails.store(true, Ordering::SeqCst);
+    proxy.vm.wake_takes.store(500, Ordering::SeqCst);
+    let chat_2 = "/api/orchestration/threads/t2/bounded";
+    let dropped = tokio::time::timeout(Duration::from_millis(200), proxy.send("GET", chat_2)).await;
+    assert!(dropped.is_err() && proxy.vm.wakes() == 1);
+    client.request(10, "projects.writeFile", json!({})).await;
+    assert_eq!(client.next().await["exit"]["_tag"], "Failure");
+    assert_eq!(proxy.vm.wakes(), 1);
+
+    // Asked for after the failure.
+    assert_eq!(proxy.send("GET", chat_2).await.status(), 503);
+    assert_eq!(proxy.vm.wakes(), 2);
+}
+
+#[tokio::test]
+async fn a_request_from_before_a_pause_does_not_undo_it() {
+    let (proxy, _client) = Proxy::torn_down().await;
+    proxy.vm.stalls.store(true, Ordering::SeqCst);
+    let pause = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        proxy.machine.forget_wake();
+        proxy.vm.set_power(PowerState::Paused);
+        proxy.vm.stalls.store(false, Ordering::SeqCst);
+    };
+    let request = proxy.send("POST", "/api/connect/anything");
+    let (answer, ()) = tokio::join!(request, pause);
+    assert_eq!(answer.status(), 503);
+    assert_eq!(proxy.vm.wakes(), 0);
+}
+
+#[tokio::test]
+async fn a_socket_does_not_undo_a_pause_for_what_came_before_it() {
+    let paused = ["retried", "kept", "held", "lost"].map(|request| async move {
+        let (proxy, mut client) = match request {
+            "retried" => Proxy::torn_down().await,
+            _ => Proxy::live().await,
+        };
+        if request == "kept" {
+            // Its tunnel broke: a message is accepted without it.
+            proxy.vm.unreachable.store(true, Ordering::SeqCst);
+            proxy.text("/api/orchestration/shell").await;
+            proxy.vm.unreachable.store(false, Ordering::SeqCst);
+        }
+        let stalls = |stalls| proxy.vm.stalls.store(stalls, Ordering::SeqCst);
+        stalls(request != "lost");
+        if request == "kept" || request == "held" {
+            // The new socket is still looking at the machine.
+            client = proxy.connect().await;
+        }
+        match request {
+            "kept" => {
+                client.message(10, "hello").await;
+                assert_eq!(client.next().await["exit"]["_tag"], "Success");
+            }
+            "lost" => client.request(10, UNANSWERED, json!({})).await,
+            _ => client.request(10, "projects.writeFile", json!({})).await,
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        proxy.machine.forget_wake();
+        if request == "retried" {
+            // The pause closes the tunnel under the first attempt.
+            proxy.vm.unreachable.store(true, Ordering::SeqCst);
+            stalls(false);
+            until("the failure", || proxy.vm.count("no tunnel") == 1).await;
+        }
+        proxy.vm.set_power(PowerState::Paused);
+        stalls(false);
+        proxy.after(30).await;
+        assert_eq!(proxy.vm.wakes(), 0, "{request}");
+
+        // Asked for after the pause.
+        proxy.vm.unreachable.store(false, Ordering::SeqCst);
+        client.request(11, "projects.writeFile", json!({})).await;
+        until("the wake", || proxy.vm.wakes() == 1).await;
+    });
+    futures_util::future::join_all(paused).await;
 }
 
 /// What T3 Code asks for on its own, or for a panel left open, as well as for a person.
@@ -1174,6 +1456,60 @@ async fn a_web_page_cannot_use_the_link_of_another_t3_server() {
     assert_eq!(proxy.vm.wakes(), 1);
 }
 
+#[tokio::test]
+async fn a_capture_before_a_pause_ends_in_time_after_waiting_for_another() {
+    let (proxy, _client) = Proxy::live().await;
+    let reads = || proxy.vm.count("GET /api/orchestration/threads/t1/bounded");
+    let before = reads();
+    proxy.vm.chats_hang.store(true, Ordering::SeqCst);
+    proxy.vm.set_row(json!({"status": "idle", "title": "new"}));
+    proxy.clock.advance(Duration::from_secs(60));
+    until("the passive Capture", || reads() == before + 1).await;
+    proxy.clock.advance(Duration::from_secs(8));
+    let machine = proxy.machine.clone();
+    let capture = tokio::spawn(async move { machine.capture_before_pause().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    proxy.clock.advance(Duration::from_secs(3));
+    until("its turn", || reads() == before + 2).await;
+    proxy.clock.advance(Duration::from_secs(8));
+    let captured = tokio::time::timeout(Duration::from_secs(5), capture).await;
+    let manifest = captured.expect("within 11s of the pause").unwrap().unwrap();
+    assert_eq!(manifest.captured_at.timestamp(), 71);
+}
+
+/// Gives the machine's proxy a port that is free.
+fn use_free_port(store: &Store) -> u16 {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    let set_port = |state: &mut t3bruny_lib::store::State| {
+        state.machines.get_mut(VM).unwrap().local_port = port;
+        Ok(())
+    };
+    store.update(set_port).unwrap();
+    port
+}
+
+#[tokio::test]
+async fn quitting_marks_a_live_machine_stale_and_saves_what_was_recorded() {
+    let mut proxy = Proxy::start().await;
+    proxy.port = use_free_port(&proxy.store);
+    let proxies = ProxyManager::new(proxy.context.clone());
+    let machine = proxies.start(VM).await.unwrap();
+    let mut client = proxy.connect().await;
+    until("a Capture", || machine.manifest().is_some()).await;
+    let entries = "projects.listEntries";
+    client.request(1, entries, json!({"cwd": "/w"})).await;
+    assert_eq!(client.next().await["exit"]["value"]["tag"], entries);
+    let saved = || std::fs::read_to_string(proxy.recordings().join("cache.json")).unwrap();
+    let is_stale = || proxy.store.read(|state| state.machines[VM].cache_stale);
+    assert!(!saved().contains(entries) && !is_stale());
+
+    proxies.stop_all();
+
+    assert!(saved().contains(entries) && is_stale());
+    client.assert_closes_to_reconnect().await;
+}
+
 /// The proxies, as the pause pipeline is given them.
 struct Proxies(ProxyManager);
 
@@ -1208,14 +1544,7 @@ async fn a_pause_captures_the_machine_before_its_tunnel_closes() {
     let vm = Machine::start().await;
     let store = desktop.app.store.clone();
     let context = context(&vm, store.clone(), clock.clone(), desktop.root.path());
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = free.local_addr().unwrap().port();
-    drop(free);
-    let set_port = |state: &mut t3bruny_lib::store::State| {
-        state.machines.get_mut(VM).unwrap().local_port = port;
-        Ok(())
-    };
-    store.update(set_port).unwrap();
+    use_free_port(&store);
     let proxies = ProxyManager::new(context);
     let machine = proxies.start(VM).await.unwrap();
     machine.server(false).await.unwrap();
@@ -1240,4 +1569,43 @@ async fn a_pause_captures_the_machine_before_its_tunnel_closes() {
     let manifest = machine.manifest().unwrap();
     assert_eq!(manifest.captured_at, clock.now());
     assert_eq!(manifest.per_thread_sequences["t1"], 7);
+}
+
+#[tokio::test]
+async fn a_machine_that_bruny_did_not_pause_is_reached_again() {
+    let desktop = Desktop::new(FakeClock::new(DateTime::UNIX_EPOCH)).await;
+    let (app, bruny) = (&desktop.app, &desktop.bruny);
+    let running = support::vm(VM, "calm-otter", "running");
+    bruny.on(&format!("/v1/vms/{VM}"), 200, running.clone());
+    bruny.on("/v1/vms", 200, page(vec![running], None));
+    app.refresh_fleet().await;
+    let vm = Machine::start().await;
+    let ssh = tcp_forward_ssh_script(vm.port.load(Ordering::SeqCst) as u16);
+    let ssh = fake_executable(&desktop.root.path().join("ssh"), &ssh);
+    app.transport.set_ssh_program(ssh);
+    app.store.add_machine(VM, "calm-otter").unwrap();
+    let set_up = |state: &mut t3bruny_lib::store::State| {
+        let record = state.machines.get_mut(VM).unwrap();
+        record.local_port = 0;
+        record.proxy.upstream_token = Some("upstream-token".into());
+        Ok(())
+    };
+    app.store.update(set_up).unwrap();
+    let runtime = Arc::downgrade(app);
+    app.lifecycle.set_proxy(Arc::new(runtime));
+    let machine = app.proxies.start(VM).await.unwrap();
+    machine.server(false).await.unwrap();
+    let captures = || vm.count("GET /api/orchestration/shell");
+    until("the first Capture", || machine.manifest().is_some()).await;
+    for status in [500, 409] {
+        bruny.on(&format!("/v1/vms/{VM}/actions"), status, json!({}));
+        let captured = captures();
+
+        app.pause_machine_pipeline(VM, PAUSE).await.unwrap_err();
+
+        assert_eq!(captures(), captured + 1);
+        assert!(desktop.record(VM).cache_stale, "it goes on");
+        machine.server(false).await.unwrap();
+        assert_eq!(machine.phase(), ProxyPhase::LiveConnected);
+    }
 }

@@ -168,13 +168,18 @@ impl App {
                     self.update_vm(vm_id, |vm| vm.desired_state = "stopped".into());
                     self.follow(&client, operation).await?;
                 }
-                // Already pausing or paused, which the check below settles.
-                Err(e) if e.status() == Some(StatusCode::CONFLICT) => {
-                    if self.vm(&client, vm_id).await?.desired_state != "stopped" {
+                Err(e) => {
+                    // Already pausing or paused, which the check below settles.
+                    let pauses = e.status() == Some(StatusCode::CONFLICT)
+                        && (self.vm(&client, vm_id).await)
+                            .is_ok_and(|vm| vm.desired_state == "stopped");
+                    if !pauses {
+                        if let Some(proxy) = self.proxies.machine(vm_id) {
+                            proxy.pause_failed();
+                        }
                         return Err(explain(e));
                     }
                 }
-                Err(e) => return Err(explain(e)),
             }
         }
         self.wait_for(&client, vm_id, PowerState::Paused).await?;

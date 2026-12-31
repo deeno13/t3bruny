@@ -74,9 +74,14 @@ impl ProxyMachine {
         self.record().is_some_and(|record| is_stale(&record))
     }
 
-    /// Whether T3 Code is shown recordings that may be behind the machine.
+    /// Whether T3 Code is shown recordings that may be behind the machine, or, once it was paired,
+    /// nothing at all as there are none.
     pub fn shows_stale(&self) -> bool {
-        !self.gate.is_live() && self.manifest().is_some() && self.may_be_stale()
+        let Some(record) = self.record() else {
+            return false;
+        };
+        let is_shown = self.manifest().is_some() || !record.proxy.client_tokens.is_empty();
+        !self.gate.is_live() && is_shown && is_stale(&record)
     }
 
     /// Marks the recordings stale if Bruny's events show that the machine changed since. Kept, as

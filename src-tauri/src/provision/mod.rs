@@ -68,20 +68,23 @@ fn is_under_way(machines: &BTreeMap<String, Progress>, vm_id: &str) -> bool {
     machines.get(vm_id).is_some_and(|p| p.error.is_none())
 }
 
-/// Ends a setup that was given up before it finished, such as when T3 Code closes the connection
-/// that woke the machine.
-struct SetupGuard<'a> {
+/// Ends the setup of a machine once dropped, with why it failed if it did.
+struct End<'a> {
     app: &'a App,
     vm_id: &'a str,
+    error: Option<String>,
 }
 
-impl Drop for SetupGuard<'_> {
+impl Drop for End<'_> {
     fn drop(&mut self) {
-        let mut machines = self.app.provisioning.machines.lock().unwrap();
-        if let Some(progress) = machines.get_mut(self.vm_id) {
-            progress.error = Some("T3 Code setup was interrupted. Try again.".into());
+        {
+            let mut machines = self.app.provisioning.machines.lock().unwrap();
+            if self.error.is_none() {
+                machines.remove(self.vm_id);
+            } else if let Some(progress) = machines.get_mut(self.vm_id) {
+                progress.error = self.error.take();
+            }
         }
-        drop(machines);
         self.app
             .emit("provisioning", &self.app.known_provisioning());
     }
@@ -165,22 +168,17 @@ impl App {
             };
             machines.insert(vm_id.to_owned(), progress);
         }
-        let guard = SetupGuard { app: self, vm_id };
         self.emit("provisioning", &self.known_provisioning());
+        // Stays if `work` is given up halfway.
+        let interrupted = "T3 Code setup was interrupted. Try again.";
+        let mut end = End {
+            app: self,
+            vm_id,
+            error: Some(interrupted.into()),
+        };
         let result = work.await;
-        std::mem::forget(guard);
-        {
-            let mut machines = self.provisioning.machines.lock().unwrap();
-            match &result {
-                Ok(()) => drop(machines.remove(vm_id)),
-                Err(e) => {
-                    if let Some(progress) = machines.get_mut(vm_id) {
-                        progress.error = Some(process::redact(&format!("{e:#}")));
-                    }
-                }
-            }
-        }
-        self.emit("provisioning", &self.known_provisioning());
+        let error = result.as_ref().err();
+        end.error = error.map(|e| process::redact(&format!("{e:#}")));
         result
     }
 

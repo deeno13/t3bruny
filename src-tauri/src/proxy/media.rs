@@ -89,7 +89,7 @@ pub(super) async fn socket(
     target: String,
     asleep: Asleep,
 ) -> Response {
-    let server = match m.server(asleep == Asleep::Wakes).await {
+    let server = match m.server_apart(asleep == Asleep::Wakes).await {
         Ok(server) => server,
         Err(Unreachable::Asleep) if asleep == Asleep::PortRefused => {
             let refused = [(TUNNEL_PORT_REFUSED, "1")];
@@ -99,9 +99,12 @@ pub(super) async fn socket(
     };
     match server.connect(&target).await {
         Ok(up) => upgrade.on_upgrade(move |down| async move {
-            // Of what a person does here only dictation is certain not to be a heartbeat.
+            // Dictation is use for as long as it goes on. A preview page that someone clicks
+            // through opens tunnel after tunnel; one left open may send heartbeats through its own.
+            let mut is_new = true;
             let used = || {
-                if asleep == Asleep::Wakes {
+                let first = std::mem::take(&mut is_new);
+                if asleep == Asleep::Wakes || asleep == Asleep::PortRefused && first {
                     m.gate.used();
                 }
             };
@@ -158,7 +161,7 @@ fn leaves_its_route(path: &str) -> bool {
 /// Passes frames both ways until either side ends, close code and reason included: T3 Code reads
 /// them to tell a closed tab from a stream to reopen.
 /// `used` is told of every message from T3 Code.
-async fn pump(down: WebSocket, up: Upstream, used: impl Fn()) {
+async fn pump(down: WebSocket, up: Upstream, mut used: impl FnMut()) {
     let (mut to_client, mut from_client) = down.split();
     let (mut to_machine, mut from_machine) = up.split();
     let upward = async {
