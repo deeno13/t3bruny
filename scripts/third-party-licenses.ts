@@ -87,7 +87,24 @@ for (const { name, version, identifier = "unknown", text } of packages) {
   const licenses = identifier.replace(/[()]/g, "").split(/ (?:OR|AND) /);
   if (!licenses.every((license) => accepted.has(license))) rejected.push(label);
   // Some packages ship nothing, or only an SPDX manifest, instead of the license itself.
-  if (!text || text.startsWith("SPDXVersion:")) flagged.add(`no license text: ${label}`);
+  if (text && !text.startsWith("SPDXVersion:")) {
+    add(text, label);
+    continue;
+  }
+  // Opener 2.7.3 ships only LICENSE.spdx on npm. Its Rust crate comes from the same
+  // upstream commit (8c588be430d803019702f401e80b7cd5f1949aea) and ships both texts.
+  if (name === "@tauri-apps/plugin-opener" && version === "2.7.3") {
+    const opener = rust.crates.find(
+      ({ package: crate }) => crate.name === "tauri-plugin-opener" && crate.version === version,
+    );
+    if (!opener) throw new Error(`Missing matching Rust crate for ${label}`);
+    const root = dirname(opener.package.manifest_path);
+    for (const file of ["LICENSE_MIT", "LICENSE_APACHE-2.0"]) {
+      add(readFileSync(join(root, file), "utf8"), label);
+    }
+    continue;
+  }
+  flagged.add(`no license text: ${label}`);
   add(text ?? "No license file.", label);
 }
 if (rejected.length > 0) {
