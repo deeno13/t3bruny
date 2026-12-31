@@ -53,6 +53,9 @@ function IdlePolicySettings() {
           </select>
         </label>
       )}
+      {policy.effectivePlan === "trial" && policy.notificationsRefused && (
+        <p className="panel-meta">Notifications are off for t3bruny. Idle Nudges appear only in the Machines list.</p>
+      )}
       <label className="setting-row">
         Idle Tunnel Teardown after
         <select

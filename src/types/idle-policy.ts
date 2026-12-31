@@ -16,4 +16,6 @@ export interface IdlePolicy {
   /** Each machine's own idle time by VM id: null is the account's default, 0 is never. */
   idlePauseMinutes: Record<string, number | null>;
   stayAwake: Record<string, StayAwake>;
+  /** Idle Nudges reach the popover only. */
+  notificationsRefused: boolean;
 }

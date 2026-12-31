@@ -73,6 +73,8 @@ pub struct IdlePolicyState {
     /// Each machine's own `idle_pause_minutes`, by VM id.
     pub idle_pause_minutes: BTreeMap<String, Option<u32>>,
     pub stay_awake: BTreeMap<String, StayAwakeEntry>,
+    /// Idle Nudges reach the popover only.
+    pub notifications_refused: bool,
 }
 
 struct DetectedPlan {
@@ -138,6 +140,7 @@ impl App {
                 .map(|vm| (vm.id, vm.idle_pause_minutes))
                 .collect(),
             stay_awake: self.store.read(|state| state.stay_awake.clone()),
+            notifications_refused: self.idle_nudges.notifications_refused(),
         }
     }
 

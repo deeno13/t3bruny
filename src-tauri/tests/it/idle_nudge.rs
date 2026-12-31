@@ -1,3 +1,4 @@
+use crate::connect::tcp_forward_ssh_script;
 use crate::support::{KEY, MockBruny, page, until, vm};
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta};
@@ -44,7 +45,10 @@ impl LeaseGuard for Pool {
 #[derive(Default)]
 struct Notifier {
     delivered: Mutex<Vec<IdleNudge>>,
+    /// Titles and reasons.
+    failed: Mutex<Vec<(String, String)>>,
     cleared: Mutex<Vec<String>>,
+    refused: AtomicBool,
 }
 
 impl IdleNudgeNotifier for Notifier {
@@ -52,8 +56,17 @@ impl IdleNudgeNotifier for Notifier {
         NotificationBackend::UnbundledFallback
     }
 
+    fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::SeqCst)
+    }
+
     fn deliver(&self, nudge: &IdleNudge) {
         self.delivered.lock().unwrap().push(nudge.clone());
+    }
+
+    fn pause_failed(&self, _: &str, title: &str, reason: &str) {
+        let told = (title.to_owned(), reason.to_owned());
+        self.failed.lock().unwrap().push(told);
     }
 
     fn clear(&self, vm_id: &str) {
@@ -83,6 +96,8 @@ struct Desktop {
     pool: Arc<Pool>,
     notifier: Arc<Notifier>,
     app: Arc<App>,
+    /// What the UI was told, by topic.
+    told: Arc<Mutex<Vec<(&'static str, Value)>>>,
 }
 
 impl Desktop {
@@ -102,12 +117,14 @@ impl Desktop {
         crate::support::fake_cli(&root.path().join("bin"), cli);
         let clock = FakeClock::new(DateTime::UNIX_EPOCH + TimeDelta::days(1));
         let pool = Arc::new(Pool::default());
+        let told: Arc<Mutex<Vec<_>>> = Arc::default();
+        let ui = told.clone();
         let app = App::new(
             paths,
             AuthEnv::default(),
             clock.clone(),
             pool.clone(),
-            Box::new(|_, _| {}),
+            Box::new(move |topic, value| ui.lock().unwrap().push((topic, value))),
         )
         .unwrap();
         let notifier = Arc::new(Notifier::default());
@@ -122,6 +139,7 @@ impl Desktop {
             pool,
             notifier,
             app,
+            told,
         };
         desktop.fleet(machines).await;
         desktop.cpu(2.0);
@@ -180,6 +198,11 @@ impl Desktop {
         self.clock.advance(minutes * MINUTE);
         self.cpu(percent);
         self.app.check_idle_machines().await;
+    }
+
+    /// Where the T3 server of `MANAGED` answers too.
+    fn bruny_port(&self) -> u16 {
+        self.bruny.url.rsplit(':').next().unwrap().parse().unwrap()
     }
 
     fn metrics_requests(&self) -> usize {
@@ -355,6 +378,60 @@ async fn pause_goes_through_the_pipeline_only_when_clicked() {
 }
 
 #[tokio::test]
+async fn a_failed_pause_is_told_and_never_tried_again() {
+    let desktop = Desktop::new("trial", &[(PLAIN, "worker-01", "running")], "exit 0").await;
+    let pause = || {
+        desktop.app.handle_idle_nudge_event(IdleNudgeEvent {
+            vm_id: PLAIN.into(),
+            action: IdleNudgeAction::PauseNow,
+        })
+    };
+    let cleared = || desktop.notifier.cleared.lock().unwrap().len();
+    desktop.app.check_idle_machines().await;
+
+    // Before the pipeline takes the nudge back: it stays in the popover.
+    desktop.pool.unchecked.store(true, Ordering::SeqCst);
+    pause().await;
+    let told = (
+        "Couldn't pause worker-01".to_owned(),
+        "The Lease on worker-01 could not be checked".to_owned(),
+    );
+    assert_eq!(*desktop.notifier.failed.lock().unwrap(), [told]);
+    assert_eq!(desktop.pending(), [PLAIN]);
+    assert_eq!(cleared(), 0);
+    desktop.pool.unchecked.store(false, Ordering::SeqCst);
+
+    // After it: only the notification is left, until the Machine is busy or Paused after all.
+    desktop.bruny.on("/v1/vms/vm-1/actions", 500, json!({}));
+    pause().await;
+    assert_eq!(desktop.notifier.failed.lock().unwrap().len(), 2);
+    assert!(desktop.pending().is_empty());
+    let before = cleared();
+    desktop.later(5, 50.0).await;
+    assert_eq!(cleared(), before + 1);
+    pause().await;
+    let before = cleared();
+    desktop.fleet(&[(PLAIN, "worker-01", "stopped")]).await;
+    assert_eq!(cleared(), before + 1);
+    assert_eq!(desktop.posts(), 2);
+}
+
+#[tokio::test]
+async fn the_ui_hears_that_notifications_are_refused() {
+    let desktop = Desktop::new("trial", &[(PLAIN, "worker-01", "running")], "exit 0").await;
+    assert!(!desktop.app.idle_policy_state().notifications_refused);
+    desktop.notifier.refused.store(true, Ordering::SeqCst);
+    let event = IdleNudgeEvent {
+        vm_id: PLAIN.into(),
+        action: IdleNudgeAction::PermissionChanged,
+    };
+    desktop.app.handle_idle_nudge_event(event).await;
+    let (topic, policy) = desktop.told.lock().unwrap().pop().unwrap();
+    assert_eq!(topic, "idlePolicy");
+    assert_eq!(policy["notificationsRefused"], true);
+}
+
+#[tokio::test]
 async fn snooze_holds_nudges_back_for_thirty_minutes() {
     let desktop = Desktop::new("trial", &[(PLAIN, "worker-01", "running")], "exit 0").await;
     desktop.app.check_idle_machines().await;
@@ -458,15 +535,8 @@ async fn an_open_tunnel_is_probed_instead() {
             Ok(())
         })
         .unwrap();
-    let port = desktop
-        .bruny
-        .url
-        .rsplit(':')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    desktop.app.lifecycle.set_transport(Arc::new(Tunnel(port)));
+    let tunnel = Tunnel(desktop.bruny_port());
+    desktop.app.lifecycle.set_transport(Arc::new(tunnel));
     let shell = "/api/orchestration/shell";
     desktop.bruny.on(
         shell,
@@ -478,4 +548,53 @@ async fn an_open_tunnel_is_probed_instead() {
     desktop.bruny.on(shell, 200, json!({ "threads": [] }));
     desktop.later(15, 2.0).await;
     assert_eq!(desktop.delivered(), 1);
+}
+
+#[tokio::test]
+async fn a_turn_the_proxy_sees_takes_a_standing_nudge_back() {
+    let machines = [(MANAGED, "calm-otter", "running")];
+    let desktop = Desktop::new("trial", &machines, "exit 0").await;
+    let probe = desktop.probe(Some(false));
+    let app = &desktop.app;
+    app.check_idle_machines().await;
+    assert_eq!(desktop.pending(), [MANAGED]);
+
+    // T3 Code is used through the real proxy and tunnel, and an agent waits on its model.
+    let ssh = tcp_forward_ssh_script(desktop.bruny_port());
+    let ssh = crate::support::fake_executable(&desktop._root.path().join("ssh"), &ssh);
+    app.transport.set_ssh_program(ssh);
+    app.store
+        .update(|state| {
+            let record = state.machines.get_mut(MANAGED).unwrap();
+            record.local_port = 0;
+            record.proxy.upstream_token = Some(KEY.into());
+            Ok(())
+        })
+        .unwrap();
+    let environment = json!({ "environmentId": "env-1" });
+    let shell = |run: Value| {
+        let threads = json!([{ "id": "t", "activeRunId": run }]);
+        let shell = json!({ "snapshotSequence": 1, "threads": threads });
+        desktop.bruny.on("/api/orchestration/shell", 200, shell);
+    };
+    desktop
+        .bruny
+        .on("/.well-known/t3/environment", 200, environment);
+    desktop
+        .bruny
+        .on("/api/auth/session", 200, json!({ "authenticated": true }));
+    shell(json!("run-1"));
+    let proxy = app.proxies.start(MANAGED).await.unwrap();
+    proxy.refresh().await.unwrap();
+    desktop.later(5, 2.0).await;
+    assert!(desktop.pending().is_empty());
+    assert_eq!(probe.asked.lock().unwrap().len(), 1, "known without asking");
+
+    // The idle time starts over once the turn ends.
+    shell(Value::Null);
+    proxy.refresh().await.unwrap();
+    desktop.later(10, 2.0).await;
+    assert!(desktop.pending().is_empty());
+    desktop.later(5, 2.0).await;
+    assert_eq!(desktop.pending(), [MANAGED]);
 }

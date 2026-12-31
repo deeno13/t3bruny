@@ -151,10 +151,22 @@ impl IdleNudgeNotifier for PlainNotifier {
         idle_nudge::NotificationBackend::UnbundledFallback
     }
 
+    /// Nothing says so here.
+    fn is_refused(&self) -> bool {
+        false
+    }
+
     fn deliver(&self, nudge: &idle_nudge::IdleNudge) {
         let shown = self.0.notification().builder().title(nudge.title()).show();
         if let Err(e) = shown {
             tracing::warn!("could not show an Idle Nudge: {e}");
+        }
+    }
+
+    fn pause_failed(&self, _vm_id: &str, title: &str, reason: &str) {
+        let notification = self.0.notification().builder();
+        if let Err(e) = notification.title(title).body(reason).show() {
+            tracing::warn!("could not show that a pause failed: {e}");
         }
     }
 

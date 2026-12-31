@@ -168,6 +168,7 @@ const TOPICS: Topics = {
     effectivePlan: "trial",
     idlePauseMinutes: {},
     stayAwake: {},
+    notificationsRefused: false,
   },
   idleNudge: [],
   pulls: {},

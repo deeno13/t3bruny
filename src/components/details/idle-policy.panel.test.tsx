@@ -13,6 +13,7 @@ const policy = (change: Partial<IdlePolicy> = {}): IdlePolicy => ({
   effectivePlan: "trial",
   idlePauseMinutes: {},
   stayAwake: {},
+  notificationsRefused: false,
   ...change,
 });
 const work = (idle: number | null) =>

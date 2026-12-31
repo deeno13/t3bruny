@@ -42,6 +42,8 @@ pub enum IdleNudgeAction {
     Snooze30m,
     OpenApp,
     Dismissed,
+    /// No answer to the nudge itself: notifications have been allowed or refused.
+    PermissionChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,14 +78,20 @@ impl IdleNudge {
     }
 }
 
-/// Where Idle Nudges are delivered. Neither call may block.
+/// Where Idle Nudges are delivered. No call may block.
 pub trait IdleNudgeNotifier: Send + Sync {
     fn backend(&self) -> NotificationBackend;
+
+    /// The user or the system refused notifications when one was last delivered.
+    fn is_refused(&self) -> bool;
 
     /// Replaces the Machine's earlier nudge, if it is still there.
     fn deliver(&self, nudge: &IdleNudge);
 
-    /// Takes the Machine's nudge back.
+    /// Says in the place of the Machine's nudge that the user's Pause failed, and offers it again.
+    fn pause_failed(&self, vm_id: &str, title: &str, reason: &str);
+
+    /// Takes back what was delivered about the Machine.
     fn clear(&self, vm_id: &str);
 }
 
@@ -122,6 +130,15 @@ struct Idleness {
     low: Option<(DateTime<Utc>, DateTime<Utc>)>,
     snoozed_until: Option<DateTime<Utc>>,
     nudge: Option<IdleNudge>,
+    /// The user was told that their Pause failed.
+    pause_failed: bool,
+}
+
+impl Idleness {
+    /// Something delivered about the Machine may still be there.
+    fn is_notified(&self) -> bool {
+        self.nudge.is_some() || self.pause_failed
+    }
 }
 
 #[derive(Default)]
@@ -140,6 +157,10 @@ impl IdleNudges {
     /// Once, at startup. Without it the machine itself is asked.
     pub fn set_probe(&self, probe: Arc<dyn TurnProbe>) {
         let _ = self.probe.set(probe);
+    }
+
+    pub(crate) fn notifications_refused(&self) -> bool {
+        self.notifier.get().is_some_and(|n| n.is_refused())
     }
 
     fn take_back(&self, vm_id: &str) {
@@ -244,6 +265,15 @@ impl App {
             machine.low = Some((since, now));
             (since, machine.nudge.is_some())
         };
+        // Also with a nudge out: its Pause would cut the turn off.
+        if self
+            .proxies
+            .machine(&vm.id)
+            .is_some_and(|p| p.sees_active_turn() == Some(true))
+        {
+            self.restart_idle_timer(&vm.id);
+            return;
+        }
         let idle = now - since;
         // Asked once for each stretch of idleness.
         if nudged || idle + SAMPLE_SLACK < window {
@@ -353,12 +383,33 @@ impl App {
             IdleNudgeAction::PauseNow => {
                 if let Err(e) = self.pause_from_nudge(&event.vm_id).await {
                     tracing::warn!("could not pause {}: {e:#}", event.vm_id);
+                    // A notification has room for the outermost reason only.
+                    let reason = crate::process::redact(&e.to_string());
+                    self.notify_pause_failed(&event.vm_id, &reason);
                 }
             }
             IdleNudgeAction::Snooze30m => self.snooze_idle_nudge(&event.vm_id),
             // The shell opens the popover.
             IdleNudgeAction::OpenApp => {}
+            IdleNudgeAction::PermissionChanged => self.emit_idle_policy(),
             IdleNudgeAction::Dismissed => tracing::debug!("Idle Nudge dismissed"),
+        }
+    }
+
+    /// The notification is gone with the click, and the popover may be closed.
+    fn notify_pause_failed(&self, vm_id: &str, reason: &str) {
+        let Some(vm) = self.cached_vms().into_iter().find(|vm| vm.id == vm_id) else {
+            return;
+        };
+        self.idle_nudges
+            .machines
+            .lock()
+            .unwrap()
+            .entry(vm_id.to_owned())
+            .or_default()
+            .pause_failed = true;
+        if let Some(notifier) = self.idle_nudges.notifier.get() {
+            notifier.pause_failed(vm_id, &format!("Couldn't pause {}", vm.name), reason);
         }
     }
 
@@ -371,7 +422,7 @@ impl App {
         if let PauseOutcome::SkippedForeignLease(lease) = outcome {
             let Some(host) = lease.host else {
                 // The nudge stays in the popover: the machine still runs, maybe unused.
-                bail!("the Lease on {} could not be checked", lease.vm_name);
+                bail!("The Lease on {} could not be checked", lease.vm_name);
             };
             self.clear_idle_nudge(vm_id);
             bail!("{} is leased by {host}", lease.vm_name);
@@ -403,6 +454,7 @@ impl App {
             .get_mut(vm_id)
             .is_some_and(|m| {
                 m.low = None;
+                m.pause_failed = false;
                 m.nudge.take().is_some()
             });
         self.idle_nudges.take_back(vm_id);
@@ -432,7 +484,7 @@ impl App {
             .lock()
             .unwrap()
             .get(vm_id)
-            .is_some_and(|m| m.low.is_some() || m.nudge.is_some());
+            .is_some_and(|m| m.low.is_some() || m.is_notified());
         if tracked {
             self.clear_idle_nudge(vm_id);
         }
@@ -450,20 +502,24 @@ impl App {
         {
             let mut machines = self.idle_nudges.machines.lock().unwrap();
             for vm in &vms {
-                if vm.power_state() == PowerState::Running {
+                let power = vm.power_state();
+                if power == PowerState::Running {
                     continue;
                 }
                 // Kept while it does not run, so that it starts from here once it does.
                 let machine = machines.entry(vm.id.clone()).or_default();
                 machine.since_at_least = Some(now);
                 machine.low = None;
-                if machine.nudge.take().is_some() {
+                // A Machine stuck on its way to Paused is what the user was told of.
+                let paused_after_all =
+                    power == PowerState::Paused && std::mem::take(&mut machine.pause_failed);
+                if machine.nudge.take().is_some() || paused_after_all {
                     gone.push(vm.id.clone());
                 }
             }
             machines.retain(|id, machine| {
                 let known = vms.iter().any(|vm| vm.id == *id);
-                if !known && machine.nudge.is_some() {
+                if !known && machine.is_notified() {
                     gone.push(id.clone());
                 }
                 known
@@ -482,7 +538,7 @@ impl App {
         let machines = std::mem::take(&mut *self.idle_nudges.machines.lock().unwrap());
         let mut had = false;
         for (vm_id, machine) in machines {
-            if machine.nudge.is_some() {
+            if machine.is_notified() {
                 had = true;
                 self.idle_nudges.take_back(&vm_id);
             }

@@ -20,7 +20,9 @@ use objc2_user_notifications::{
     UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 const CATEGORY_IDLE_NUDGE: &str = "T3BRUNY_IDLE_NUDGE";
@@ -147,7 +149,7 @@ pub(super) fn install(
         }
         let center = UNUserNotificationCenter::currentNotificationCenter();
         let delegate = Delegate::alloc(mtm).set_ivars(DelegateIvars {
-            events,
+            events: events.clone(),
             previous: center.delegate(),
         });
         let delegate: Retained<Delegate> = unsafe { msg_send![super(delegate), init] };
@@ -155,7 +157,10 @@ pub(super) fn install(
         register_category(&center);
         *installed = Some(delegate);
     });
-    Some(Arc::new(MacNotifier { main_thread }))
+    Some(Arc::new(MacNotifier {
+        main_thread,
+        notices: Arc::new(Notices::new(events)),
+    }))
 }
 
 fn register_category(center: &UNUserNotificationCenter) {
@@ -207,13 +212,14 @@ fn extract_vm_id(user_info: &NSDictionary) -> Option<String> {
     Some(value.downcast::<NSString>().ok()?.to_string())
 }
 
-fn content(nudge: &IdleNudge) -> Retained<UNMutableNotificationContent> {
+fn content(vm_id: &str, notice: &Notice) -> Retained<UNMutableNotificationContent> {
     let content = UNMutableNotificationContent::new();
-    content.setTitle(&NSString::from_str(&nudge.title()));
+    content.setTitle(&NSString::from_str(&notice.title));
+    content.setBody(&NSString::from_str(&notice.body));
     content.setCategoryIdentifier(&NSString::from_str(CATEGORY_IDLE_NUDGE));
     content.setSound(Some(&UNNotificationSound::defaultSound()));
     let key = NSString::from_str(USER_INFO_VM_ID);
-    let value = NSString::from_str(&nudge.vm_id);
+    let value = NSString::from_str(vm_id);
     let user_info: Retained<NSDictionary<NSString, NSString>> =
         NSDictionary::from_slices(&[&*key], &[&*value]);
     // SAFETY: a dictionary of strings is a dictionary of objects.
@@ -222,37 +228,84 @@ fn content(nudge: &IdleNudge) -> Retained<UNMutableNotificationContent> {
     content
 }
 
-struct MacNotifier {
-    main_thread: MainThread,
+/// The words of a notification with **Pause** and **Snooze 30m**.
+struct Notice {
+    title: String,
+    body: String,
 }
 
-impl IdleNudgeNotifier for MacNotifier {
-    fn backend(&self) -> NotificationBackend {
-        NotificationBackend::NativeMacOS
+/// The notices not taken back, by VM id. macOS may answer whether they are allowed much later.
+struct Notices {
+    standing: Mutex<HashMap<String, Notice>>,
+    refused: AtomicBool,
+    events: mpsc::UnboundedSender<IdleNudgeEvent>,
+}
+
+impl Notices {
+    fn new(events: mpsc::UnboundedSender<IdleNudgeEvent>) -> Self {
+        Self {
+            standing: Mutex::default(),
+            refused: AtomicBool::new(false),
+            events,
+        }
     }
 
-    fn deliver(&self, nudge: &IdleNudge) {
-        let nudge = nudge.clone();
+    /// Notes whether notifications are allowed, and if so has the Machine's notice added, unless
+    /// it was taken back meanwhile.
+    fn answered(&self, vm_id: &str, granted: bool, add: impl FnOnce(&Notice)) {
+        if self.refused.swap(!granted, Ordering::SeqCst) == granted {
+            let _ = self.events.send(IdleNudgeEvent {
+                vm_id: vm_id.to_owned(),
+                action: IdleNudgeAction::PermissionChanged,
+            });
+        }
+        if !granted {
+            tracing::warn!("notifications are not allowed; see the popover");
+            return;
+        }
+        // Held while it is added, so that taking it back comes after.
+        let standing = self.standing.lock().unwrap();
+        if let Some(notice) = standing.get(vm_id) {
+            add(notice);
+        }
+    }
+}
+
+fn add(vm_id: &str, notice: &Notice) {
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(&request_id(vm_id)),
+        &content(vm_id, notice),
+        None,
+    );
+    let added = RcBlock::new(|error: *mut NSError| {
+        // SAFETY: null or a valid error for the length of the call.
+        if let Some(error) = unsafe { error.as_ref() } {
+            tracing::warn!("could not deliver an Idle Nudge: {error}");
+        }
+    });
+    UNUserNotificationCenter::currentNotificationCenter()
+        .addNotificationRequest_withCompletionHandler(&request, Some(&added));
+}
+
+struct MacNotifier {
+    main_thread: MainThread,
+    notices: Arc<Notices>,
+}
+
+impl MacNotifier {
+    /// Replaces the Machine's earlier notification.
+    fn post(&self, vm_id: &str, notice: Notice) {
+        let vm_id = vm_id.to_owned();
+        let notices = self.notices.clone();
+        notices
+            .standing
+            .lock()
+            .unwrap()
+            .insert(vm_id.clone(), notice);
         (self.main_thread)(Box::new(move || {
             // Asks the user the first time only, so not before there is something to say.
             let authorized = RcBlock::new(move |granted: Bool, _: *mut NSError| {
-                if !granted.as_bool() {
-                    tracing::warn!("notifications are not allowed; see the popover");
-                    return;
-                }
-                let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-                    &NSString::from_str(&request_id(&nudge.vm_id)),
-                    &content(&nudge),
-                    None,
-                );
-                let added = RcBlock::new(|error: *mut NSError| {
-                    // SAFETY: null or a valid error for the length of the call.
-                    if let Some(error) = unsafe { error.as_ref() } {
-                        tracing::warn!("could not deliver an Idle Nudge: {error}");
-                    }
-                });
-                UNUserNotificationCenter::currentNotificationCenter()
-                    .addNotificationRequest_withCompletionHandler(&request, Some(&added));
+                notices.answered(&vm_id, granted.as_bool(), |notice| add(&vm_id, notice));
             });
             UNUserNotificationCenter::currentNotificationCenter()
                 .requestAuthorizationWithOptions_completionHandler(
@@ -261,8 +314,35 @@ impl IdleNudgeNotifier for MacNotifier {
                 );
         }));
     }
+}
+
+impl IdleNudgeNotifier for MacNotifier {
+    fn backend(&self) -> NotificationBackend {
+        NotificationBackend::NativeMacOS
+    }
+
+    fn is_refused(&self) -> bool {
+        self.notices.refused.load(Ordering::SeqCst)
+    }
+
+    fn deliver(&self, nudge: &IdleNudge) {
+        let notice = Notice {
+            title: nudge.title(),
+            body: String::new(),
+        };
+        self.post(&nudge.vm_id, notice);
+    }
+
+    fn pause_failed(&self, vm_id: &str, title: &str, reason: &str) {
+        let notice = Notice {
+            title: title.to_owned(),
+            body: reason.to_owned(),
+        };
+        self.post(vm_id, notice);
+    }
 
     fn clear(&self, vm_id: &str) {
+        self.notices.standing.lock().unwrap().remove(vm_id);
         let id = request_id(vm_id);
         (self.main_thread)(Box::new(move || {
             let ids = NSArray::from_retained_slice(&[NSString::from_str(&id)]);
@@ -285,18 +365,45 @@ mod tests {
 
     #[test]
     fn a_nudge_carries_its_machine_and_actions_are_told_apart() {
-        let nudge = IdleNudge {
-            vm_id: "vm-1".into(),
-            vm_name: "calm-otter".into(),
-            idle_minutes: 15,
+        let notice = Notice {
+            title: "calm-otter idle for 15m — Pause now?".into(),
+            body: String::new(),
         };
-        assert_eq!(
-            extract_vm_id(&content(&nudge).userInfo()).as_deref(),
-            Some("vm-1")
-        );
+        let content = content("vm-1", &notice);
+        assert_eq!(extract_vm_id(&content.userInfo()).as_deref(), Some("vm-1"));
         let action = |id: &str| classify_action(&NSString::from_str(id));
         assert_eq!(action("PAUSE_NOW"), Some(IdleNudgeAction::PauseNow));
         assert_eq!(action("SNOOZE_30M"), Some(IdleNudgeAction::Snooze30m));
         assert_eq!(action("something else"), None);
+    }
+
+    #[test]
+    fn a_late_permission_shows_only_what_was_not_taken_back() {
+        let (events, mut received) = mpsc::unbounded_channel();
+        let notifier = MacNotifier {
+            main_thread: Box::new(|_| {}),
+            notices: Arc::new(Notices::new(events)),
+        };
+        let answered = |granted| {
+            let mut added = None;
+            let add = |notice: &Notice| added = Some(notice.title.clone());
+            notifier.notices.answered("vm-1", granted, add);
+            added
+        };
+        notifier.pause_failed("vm-1", "first", "");
+        assert_eq!(answered(false), None);
+        assert!(notifier.is_refused());
+        notifier.pause_failed("vm-1", "second", "");
+        assert_eq!(answered(true).as_deref(), Some("second"));
+        assert!(!notifier.is_refused());
+        notifier.clear("vm-1");
+        assert_eq!(answered(true), None);
+
+        let mut changes = 0;
+        while let Ok(event) = received.try_recv() {
+            assert_eq!(event.action, IdleNudgeAction::PermissionChanged);
+            changes += 1;
+        }
+        assert_eq!(changes, 2);
     }
 }
