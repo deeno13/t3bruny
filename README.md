@@ -24,7 +24,7 @@ Releases are ad-hoc signed, without an Apple Developer ID. The checksum catches 
 
 - macOS on Apple Silicon or Intel. No minimum macOS version has been set or tested.
 - A [Bruny](https://bruny.dev) account and API key.
-- The `bruny` CLI (developed against 0.6.8). If it's missing, the app offers to run Bruny's installer. `t3bruny` uses `BRUNY_API_KEY`, or the key `bruny login` saved.
+- The `bruny` CLI (developed against 0.6.8). If it's missing, the app offers to run Bruny's installer. Sign in with `bruny login`, or paste an API key in the app. `BRUNY_API_KEY` works only if it is in the app's own environment; an app opened from Finder doesn't see variables exported in `.zshrc`.
 - T3 Code Desktop, to open Machines in T3 Code. The Machine controls work without it.
 - Git, for adding a local project to a Machine.
 
@@ -49,7 +49,7 @@ The app is at `src-tauri/target/release/bundle/macos/t3bruny.app`. For developme
 - **Idle handling by plan:** Your Bruny `abx_` API key is never written into a Machine. On Work and Company plans you can set Native Idle Pause (`idle_pause_minutes`), and **Stay Awake** turns it off for a while. On Trial and unknown plans, `t3bruny` sends **Idle Nudge** notifications and never pauses a Machine on its own.
 - **Bruny controls:** CPU, RAM, and disk sparklines over the last 15 minutes, Snapshot, Instant Fork, Time-Travel Restore, Port Links (`bruny host`), Activity Feed, Delete Lock, **Pause All**, estimated USD/MYR cost, and a Trial quota gauge.
 - **Launchers:** Open in T3 Code, Bruny Desktop (in your browser), Attach Terminal (Ghostty, iTerm2, or Terminal.app), and VS Code or Cursor over Remote-SSH. The editor launchers ask once, then run `bruny ssh-config`, which edits `~/.ssh/config`.
-- **For agents:** A localhost MCP server (streamable HTTP), and an opt-in **Worker Pool** that shares its lock format with `bruny-pool`.
+- **For agents:** A localhost MCP server (streamable HTTP) that you register with Claude Code, Codex, or Antigravity in Settings, and an opt-in **Worker Pool** that shares its lock format with `bruny-pool`.
 
 ## Known limitations
 
@@ -59,7 +59,9 @@ The app is at `src-tauri/target/release/bundle/macos/t3bruny.app`. For developme
 - Using an original Machine and its Instant Fork side by side in T3 Code is untested.
 - T3 Connect from a second device is untested.
 - Native Idle Pause on Bruny Work and Company plans is untested.
-- `t3bruny` doesn't wake a Paused Machine for scheduled T3 automations. Keep the Machine running if one has to fire; on Work and Company plans, **Stay Awake** holds off Native Idle Pause for up to 2 hours. Turning on T3 Connect also sets T3's `holdWebhooksWhileOffline`, which covers webhooks and doesn't wake the Machine.
+- Delete T3-Managed Machines from `t3bruny`. One deleted in Bruny's dashboard or CLI stays in T3 Code, and messages sent to it there aren't delivered.
+- Registering the MCP server writes to the default `~/.claude.json` and `~/.codex/config.toml`. If you set `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, copy the `t3bruny` entry to your own config.
+- `t3bruny` doesn't wake a Paused Machine for scheduled T3 automations. Keep the Machine running if one has to fire; on Work and Company plans, **Stay Awake** holds off Native Idle Pause for up to 2 hours. Turning on T3 Connect also sets T3's `holdWebhooksWhileOffline`, which covers webhooks and doesn't wake the Machine. If an automation runs while the tunnel is closed, T3 Code shows the new chat only after it reconnects, for example when you send a message.
 - Cost figures are estimates. Bruny's billing page is the authority.
 
 ## Architecture & Docs
