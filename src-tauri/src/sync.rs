@@ -152,7 +152,7 @@ struct Pull {
     state: PullState,
     /// What waits for an answer.
     staged: Option<StagedPull>,
-    /// Dropped with the rest once the pull is forgotten, which stops it.
+    /// Dropped when the pull is forgotten, which stops it.
     _going: oneshot::Sender<()>,
 }
 
@@ -1180,18 +1180,24 @@ impl App {
 
     /// Stops and forgets every pull that `which` picks. One that writes finishes that first.
     pub(crate) fn forget_pulls(&self, which: impl Fn(&str, &PullState) -> bool) {
-        let gone: Vec<_> = {
+        let staged: Vec<_> = {
             let mut latest = self.pulls.latest.lock().unwrap();
             let picked = latest.iter().filter(|(id, pull)| which(id, &pull.state));
             let picked: Vec<_> = picked.map(|(id, _)| id.clone()).collect();
-            picked.iter().filter_map(|id| latest.remove(id)).collect()
+            if picked.is_empty() {
+                return;
+            }
+            // Drop each sender before a new pull can take its place. Only keep the folders.
+            picked
+                .iter()
+                .filter_map(|id| latest.remove(id)?.staged)
+                .collect()
         };
-        if gone.is_empty() {
-            return;
-        }
         self.emit("pulls", &self.pulls());
         // Deleting a large folder takes a while.
-        std::thread::spawn(move || drop(gone));
+        if !staged.is_empty() {
+            std::thread::spawn(move || drop(staged));
+        }
     }
 
     /// Stops every pull and waits a moment for their folders to be deleted, before the app ends.
@@ -1531,16 +1537,19 @@ PORT=3000
         };
         // It cannot be deleted until it is unlocked, which is tried for 0.2s.
         lock(0o555);
+        let (going, mut stopped) = oneshot::channel();
         let pull = Pull {
             state: PullState::Running,
             staged: Some(staged),
-            _going: oneshot::channel().0,
+            _going: going,
         };
         app.pulls.latest.lock().unwrap().insert("vm-1".into(), pull);
         let start = Instant::now();
         app.cancel_pull("vm-1");
         assert!(start.elapsed() < Duration::from_millis(150));
+        let cancelled = stopped.try_recv();
         lock(0o755);
+        assert_eq!(cancelled, Err(oneshot::error::TryRecvError::Closed));
         while folder.exists() {
             assert!(start.elapsed() < Duration::from_secs(5), "not deleted");
             std::thread::sleep(Duration::from_millis(10));
