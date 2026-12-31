@@ -21,108 +21,123 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/popover-dark.png">
-    <img src="docs/img/popover-light.png" alt="t3bruny menu bar popover showing a Machine and its controls" width="360">
+    <img src="docs/img/popover-light.png" alt="A running Machine with sample CPU, RAM and disk charts, a Pause button and a link to the last T3 Code thread" width="360">
   </picture>
 </p>
 
-A Bruny account is required. T3 Code Desktop is optional and needed only to open Machines in T3 Code. The preview uses sample data.
+T3 Code Desktop is optional. You can manage your existing Bruny Machines without it.
 
 <a name="what-t3bruny-does"></a>
 
-<a name="features"></a>
-
 ## Features
 
-- **Manage Machines from the menu bar** with power controls, Pause All, CPU, RAM and disk metrics, snapshots, forks, restore, Port Links and Delete Lock. Existing Machines appear alongside T3-Managed Machines and can be adopted with **Enable T3 Code**.
-- **Browse cached T3 conversations** and shell assets while a Machine is paused or disconnected.
-- **Choose how to connect** with launchers for T3 Code, Bruny Desktop, a terminal, VS Code or Cursor. The editor launchers ask before running `bruny ssh-config`, which edits your SSH configuration.
-- **Handle idle time by plan** with Bruny's Native Idle Pause on Work and Company plans. On Trial or unknown plans, an Idle Nudge offers a manual **Pause** action and never pauses automatically.
-- **See estimated costs and quota** in USD or MYR, including a Trial quota gauge.
-- **Use agent tools when needed** through an optional localhost MCP server for Claude Code, Codex and Antigravity, and an opt-in Worker Pool compatible with `bruny-pool`.
+On a paired Machine, choose **Last thread** to return to your most recent cached conversation in T3 Code.
 
-| Action | Effect on a paused Machine |
+| What you do | What happens to a paused Machine |
 | :--- | :--- |
-| Browse cached conversations and shell assets | Stays paused |
-| Send a message, open a file or open an uncached chat | Wakes the Machine |
+| Browse the thread list or read a cached conversation | It stays paused. Your Mac serves the saved copy. |
+| Send a message | It wakes. `t3bruny` queues the message while it reconnects. |
+| Open an uncached thread or a project file, or choose **Wake & Refresh** | It wakes to fetch the latest data. |
+
+- **Manage your Machines.** Wake or pause a Machine, confirm **Pause All** or turn on Delete Lock to prevent accidental deletion.
+- **Track usage.** Check 15-minute CPU, RAM and disk charts, estimated costs in USD or MYR and your Trial quota for Machines and RAM.
+- **Connect to a workspace.** Open a terminal, launch VS Code or Cursor over Remote-SSH, or open Bruny Desktop in your browser. Each launcher wakes a paused Machine.
+- **Try changes on a copy.** Fork a Machine or a Snapshot and share an app preview with a Port Link. If you restore a Snapshot on a paused Machine, Bruny skips the undo snapshot.
+- **Choose when to pause.** Work and Company plans support Bruny's Native Idle Pause. On Trial or when the plan is unknown, `t3bruny` never auto-pauses. An Idle Nudge lets you choose **Pause** or **Snooze 30m**.
 
 <a name="install"></a>
 <a name="requirements"></a>
 
-<a name="quick-start"></a>
-
 ## Quick start
 
-You need macOS, a Bruny account and API key, and the Bruny CLI. The app was developed against Bruny CLI 0.6.8 and offers to install it if missing. Git is needed to add a local project to a Machine.
+You'll need a Mac and a Bruny account. If you're [building from source](#build-from-source), open the app you built and go straight to [Connect to Bruny](#connect-to-bruny).
 
-1. Download the `.dmg` and `SHA256SUMS` from [Releases](https://github.com/deeno13/t3bruny/releases) when available, or [build from source](#build-from-source).
-2. Keep the downloads in the same folder and verify the disk image. The command should report `OK` for the `.dmg`.
+### Install a release
+
+1. When a build is available, download the `.dmg` and `SHA256SUMS` from the same [GitHub release](https://github.com/deeno13/t3bruny/releases). Save both in the same folder.
+2. In Terminal, run this command from that folder. Continue only if it prints `OK` for your disk image.
 
    ```sh
-   shasum -a 256 -c SHA256SUMS --ignore-missing
+   shasum -a 256 -c SHA256SUMS
    ```
 
-3. Open the disk image and drag `t3bruny` to Applications. On first launch, macOS may block the app because it is not notarized. Open **System Settings > Privacy & Security** and choose **Open Anyway**.
-4. Sign in with `bruny login` or paste an API key in the app. Open its menu bar icon and select a Machine. Choose **Enable T3 Code** on an existing Machine to use it with T3 Code.
+3. Open the disk image, drag `t3bruny` to Applications and open it from there.
+4. If macOS blocks the first launch, go to **System Settings → Privacy & Security** and choose **Open Anyway**. Confirm when prompted.
+
+Release builds are signed ad hoc without an Apple Developer ID. Apple hasn't notarized them. The checksum detects a corrupted download but can't verify who built it. Updates are manual.
+
+### Connect to Bruny
+
+1. Click the `t3bruny` icon in the menu bar. If the Bruny CLI is missing, choose **Install**.
+2. If prompted, paste your Bruny API key and choose **Sign in**, or run `bruny login` in Terminal and choose **Check again**.
+3. Select an existing Machine to see its controls, or use **+** to create one.
+4. To add T3 Code, choose **Enable T3 Code** or **Wake and Enable T3 Code**. Once setup finishes, choose **Pair with T3 Code** and follow the prompt in the desktop app.
 
 <details>
-<summary>Opening an ad-hoc signed app</summary>
+<summary>CLI, Git and editor setup</summary>
 
-Releases are ad-hoc signed and not notarized with an Apple Developer ID. macOS may block the first launch. Open **System Settings → Privacy & Security** and choose **Open Anyway**. On macOS 15 and later, right-clicking and choosing **Open** no longer bypasses the block. The checksum detects a bad download but does not prove who built it. There is no automatic update.
+`t3bruny` was developed against Bruny CLI 0.6.8. It can read `BRUNY_API_KEY` from its own environment. Apps opened from Finder don't inherit variables exported in `.zshrc`.
 
-A Finder-launched app does not inherit variables exported in `.zshrc`. `BRUNY_API_KEY` works only when present in the app's own environment.
+Adding a local project requires Git. The first time you launch an editor over Remote-SSH, the app asks before running `bruny ssh-config`, which updates `~/.ssh/config`.
 
 </details>
-
-<a name="trust-and-privacy"></a>
 
 ## Trust and privacy
 
-The Bruny API key stays on the host and is never written into a Machine. T3 traffic uses a private SSH tunnel and a localhost proxy rather than a public T3 endpoint. Cached conversations stay available locally when the Machine is paused. The tunnel closes after three idle minutes by default, configurable in settings, so it does not keep the Machine awake indefinitely.
+`t3bruny` passes the API key you enter to `bruny login` on your Mac. It never copies the key into a Machine.
 
-File sync excludes common secret and dependency paths by default. Transfers are blocked if a Bruny key is found in a regular outgoing file. Explicitly opted-in environment files have Bruny credentials scrubbed. See [SECURITY.md](SECURITY.md) for the trust model and vulnerability reporting.
-
-<a name="known-limitations"></a>
-
-<a name="compatibility"></a>
-
-## Compatibility
-
-- macOS is the only release target. The release workflow builds a universal Apple Silicon and Intel binary, but Intel launch is untested. No minimum macOS version has been set or tested.
-- Cursor, T3 Connect from a second device, using an original Machine and its Instant Fork together in T3 Code, and Native Idle Pause on Work and Company plans are untested.
-- Cost figures are estimates based on loaded activity. Bruny's billing page is authoritative.
+T3 Code connects through a localhost proxy and a private SSH tunnel. The tunnel closes after three idle minutes by default. Cached chats and queued messages rely on your Mac's file permissions. The app doesn't encrypt them.
 
 <details>
-<summary>Automation, deleted Machines and MCP settings</summary>
+<summary>File transfers and agent access</summary>
 
-`t3bruny` does not wake a paused Machine for scheduled T3 automations. Keep it running when an automation must fire. On Work and Company plans, **Stay Awake** can hold off Native Idle Pause for up to two hours. T3 Connect enables T3's `holdWebhooksWhileOffline` for webhooks without waking the Machine. Chats created while the tunnel is closed appear after reconnection.
+**Folder Sync** excludes common secret files and dependencies and blocks the whole transfer if a staged file contains `abx_`. **Add Project** clones the Git remote inside the Machine. If you include environment files, the app removes lines containing Bruny API keys before sending them.
 
-Delete T3-Managed Machines from `t3bruny`. A Machine deleted through Bruny's dashboard or CLI remains in T3 Code and messages sent there are not delivered.
+The local MCP server starts with the app. In **Settings**, you can register Claude Code, Codex or Antigravity to manage Machines. Registration adds a token to the client's configuration. The optional **Worker Pool** shares leases with `bruny-pool`.
 
-MCP registration writes to `~/.claude.json` and `~/.codex/config.toml` for Claude Code and Codex. If you use `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, copy the `t3bruny` entry to your own configuration.
+Registration uses `~/.claude.json` for Claude Code and `~/.codex/config.toml` for Codex. If you use `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, copy the `t3bruny` entry to your custom configuration.
+
+See [SECURITY.md](SECURITY.md) for the limits of these checks, agent permissions and private vulnerability reporting.
 
 </details>
 
-<a name="build-from-source"></a>
+<a name="known-limitations"></a>
+
+## Compatibility
+
+- Releases target macOS only. The universal app includes Apple silicon and Intel code. Launching on an Intel Mac is untested, and the minimum macOS version hasn't been verified.
+- Cursor, T3 Connect from a second device, using an original Machine and its Instant Fork together in T3 Code, and Native Idle Pause on Work and Company plans are untested.
+- The monthly estimate covers only the activity the app has loaded. Check Bruny's billing page for actual charges.
+
+<details>
+<summary>Scheduled automations and deleted Machines</summary>
+
+`t3bruny` does not wake a paused Machine for scheduled T3 automations. Keep it running when an automation must fire. On Work and Company plans, **Stay Awake** can hold off Native Idle Pause for up to two hours. T3 Connect enables T3's `holdWebhooksWhileOffline` for webhooks without waking the Machine. Chats created while the tunnel is closed appear after reconnection.
+
+When you delete a T3-Managed Machine, remove its entry in T3 Code under **Settings → Environments**. Deleting through `t3bruny` gives you a reminder. Messages sent to a deleted Machine won't arrive.
+
+</details>
 
 ## Build from source
 
-Install Xcode Command Line Tools, [Bun](https://bun.sh), Node.js 22.12 or newer and stable Rust. Then run on macOS.
+On your Mac, install the Xcode Command Line Tools, [Bun](https://bun.sh), Node.js 22.12 or newer and stable Rust.
 
 ```sh
 git clone https://github.com/deeno13/t3bruny.git
 cd t3bruny
-bun install
+bun install --frozen-lockfile
 bun run tauri build --bundles app
+open src-tauri/target/release/bundle/macos/t3bruny.app
 ```
 
-The app is at `src-tauri/target/release/bundle/macos/t3bruny.app`. See [CONTRIBUTING.md](CONTRIBUTING.md) for development and verification commands.
+Once the menu bar icon appears, [connect to Bruny](#connect-to-bruny). See [CONTRIBUTING.md](CONTRIBUTING.md) for development and verification commands.
 
 <a name="architecture--docs"></a>
 
 ## Project links
 
 - [Glossary](GLOSSARY.md) and [architecture decisions](docs/adr/)
-- [Security](SECURITY.md) and [contributing](CONTRIBUTING.md)
+- [Security](SECURITY.md) and [issue tracker](https://github.com/deeno13/t3bruny/issues)
 - [Engineering rules](AGENTS.md) and [release checklist](docs/release-checklist.md)
 
 <a name="license--attribution"></a>
