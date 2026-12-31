@@ -201,6 +201,11 @@ function PortLinks({ machine }: { machine: Machine }) {
     }
   };
 
+  const cancelRename = () => {
+    setRenamingKey(null);
+    setSubdomainInput("");
+  };
+
   const handleDialogClose = () => {
     const dialog = dialogRef.current;
     const target = pendingPublic;
@@ -214,18 +219,6 @@ function PortLinks({ machine }: { machine: Machine }) {
 
   return (
     <div className="port-links">
-      <div className="port-links-header">
-        <h2>Port Links</h2>
-        <button
-          type="button"
-          className="port-links-refresh"
-          disabled={loading || busy !== null}
-          onClick={() => void loadLinks()}
-        >
-          Refresh
-        </button>
-      </div>
-
       <form className="port-links-add" onSubmit={(e) => void handleAdd(e)}>
         <label htmlFor={portInputId} className="visually-hidden">
           Port
@@ -243,6 +236,9 @@ function PortLinks({ machine }: { machine: Machine }) {
         />
         <button type="submit" disabled={busy !== null || portInput.trim() === ""}>
           Add Port Link
+        </button>
+        <button type="button" disabled={loading || busy !== null} onClick={() => void loadLinks()}>
+          Refresh
         </button>
       </form>
 
@@ -286,6 +282,12 @@ function PortLinks({ machine }: { machine: Machine }) {
                       disabled={rowBusy}
                       placeholder="my-app"
                       onChange={(e) => setSubdomainInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Escape") return;
+                        // Otherwise it would leave the field, and then the Machine.
+                        e.preventDefault();
+                        cancelRename();
+                      }}
                     />
                     <button type="submit" disabled={rowBusy}>
                       Save
@@ -293,10 +295,7 @@ function PortLinks({ machine }: { machine: Machine }) {
                     <button
                       type="button"
                       disabled={rowBusy}
-                      onClick={() => {
-                        setRenamingKey(null);
-                        setSubdomainInput("");
-                      }}
+                      onClick={cancelRename}
                     >
                       Cancel
                     </button>
@@ -397,7 +396,9 @@ function PortLinks({ machine }: { machine: Machine }) {
 }
 
 const portLinks: DetailsPanel = {
-  order: 20,
+  order: 80,
+  zone: "row",
+  title: "Port Links",
   Component: PortLinks,
 };
 

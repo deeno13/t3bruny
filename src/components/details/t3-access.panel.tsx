@@ -1,22 +1,29 @@
 import { useState } from "react";
 import { useBridge } from "../../api/bridge";
 import type { Machine, UndeliveredMessage } from "../../types";
+import { useJob } from "../jobs";
+import { OpenProblem, useOpenInT3Code } from "../machine-actions";
+import { Problem } from "../Problem";
 import type { DetailsPanel } from "../slots";
 
-function T3Access({ machine }: { machine: Machine }) {
+function OpenInT3Code({ machine }: { machine: Machine }) {
+  const { running, open } = useOpenInT3Code(machine);
+  if (machine.localPort === null) return null;
+  return (
+    <button type="button" className="primary" aria-disabled={running} onClick={() => open(null)}>
+      {machine.paired ? "Open in T3 Code" : "Pair with T3 Code"}
+    </button>
+  );
+}
+
+/** What T3 Code shows that the Machine does not have, or the other way round. */
+function OutOfStep({ machine }: { machine: Machine }) {
   const bridge = useBridge();
-  const [busy, setBusy] = useState<"open" | "refresh" | null>(null);
+  const { id, localPort, cacheStale, latestThread, undelivered } = machine;
+  const refresh = useJob<void>(id, "refresh");
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
-  const { id, localPort, paired, cacheStale, latestThread, undelivered } = machine;
   if (localPort === null) return null;
-
-  const run = (what: "open" | "refresh", action: Promise<void>) => {
-    setError(null);
-    setBusy(what);
-    action.catch((reason) => setError(String(reason))).finally(() => setBusy(null));
-  };
-  const open = (thread: string | null) => run("open", bridge.openInT3Code(id, thread));
 
   const fail = (reason: unknown) => setError(String(reason));
   const copy = async (message: UndeliveredMessage) => {
@@ -31,9 +38,10 @@ function T3Access({ machine }: { machine: Machine }) {
   };
 
   return (
-    <div className="t3-access">
+    <>
+      <OpenProblem machine={machine} />
       {undelivered.map((message) => (
-        <div key={message.id} className="undelivered" role="group" aria-label="Message not delivered">
+        <div key={message.id} className="notice undelivered" role="group" aria-label="Message not delivered">
           <p>{message.text}</p>
           <span className={message.reason === null ? "stale" : "destructive"}>
             {message.reason ?? "Waiting for the Machine"}
@@ -48,29 +56,24 @@ function T3Access({ machine }: { machine: Machine }) {
           )}
         </div>
       ))}
+      {error && <p role="alert">{error}</p>}
       {cacheStale && (
-        <div>
+        <div className="notice">
           <span className="stale">{latestThread ? "Cached · may be stale" : "No chats cached yet"}</span>
-          <button type="button" disabled={busy !== null} onClick={() => run("refresh", bridge.wakeAndRefresh(id))}>
-            {busy === "refresh" ? "Refreshing…" : "Wake & Refresh"}
+          <button
+            type="button"
+            aria-disabled={refresh.running}
+            onClick={() => refresh.start("Refreshing…", () => bridge.wakeAndRefresh(id))}
+          >
+            {refresh.running ? "Refreshing…" : "Wake & Refresh"}
           </button>
         </div>
       )}
-      <div className="actions">
-        <button type="button" disabled={busy === "open"} onClick={() => open(null)}>
-          {paired ? "Open in T3 Code" : "Pair with T3 Code"}
-        </button>
-        {paired && latestThread && (
-          <button type="button" disabled={busy === "open"} onClick={() => open(latestThread)}>
-            Open last thread in T3 Code
-          </button>
-        )}
-      </div>
-      {error && <p role="alert">{error}</p>}
-    </div>
+      {refresh.error && <Problem onDismiss={refresh.clear}>{refresh.error}</Problem>}
+    </>
   );
 }
 
-const t3Access: DetailsPanel = { order: 4, Component: T3Access };
+const t3Access: DetailsPanel = { order: 0, zone: "actions", Component: OpenInT3Code, Attention: OutOfStep };
 
 export default t3Access;

@@ -1,6 +1,8 @@
 import { type FormEvent, useId, useState } from "react";
 import { useBridge } from "../../api/bridge";
 import type { LocalProject, Machine } from "../../types";
+import { jobRow, useJob } from "../jobs";
+import { Problem } from "../Problem";
 import type { DetailsPanel } from "../slots";
 
 function redactSecrets(text: string): string {
@@ -16,9 +18,12 @@ function AddProject({ machine }: { machine: Machine }) {
   const [localPath, setLocalPath] = useState("");
   const [includeEnv, setIncludeEnv] = useState(false);
   const [preview, setPreview] = useState<LocalProject | null>(null);
-  const [busy, setBusy] = useState<"inspect" | "add" | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
+  const [inspecting, setInspecting] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
+  const adding = useJob(machine.id, "project");
+  const busy = inspecting ? "inspect" : adding.running ? "add" : null;
+  const error = inspectError ?? (adding.error && redactSecrets(adding.error));
+  const status = adding.job?.state === "done" ? adding.job.result : null;
 
   const pathInputId = useId();
   const envCheckboxId = useId();
@@ -29,29 +34,31 @@ function AddProject({ machine }: { machine: Machine }) {
 
   const trimmedPath = localPath.trim();
 
+  const clearError = () => {
+    setInspectError(null);
+    adding.clear();
+  };
+
   const handleInspect = async () => {
     if (!trimmedPath) return;
-    setBusy("inspect");
-    setError(null);
-    setStatus(null);
+    setInspecting(true);
+    clearError();
     setPreview(null);
     try {
       const inspected = await bridge.inspectLocalProject(trimmedPath);
       setPreview(inspected);
     } catch (reason) {
-      setError(redactSecrets(String(reason)));
+      setInspectError(redactSecrets(String(reason)));
     } finally {
-      setBusy(null);
+      setInspecting(false);
     }
   };
 
-  const handleAdd = async (event: FormEvent) => {
+  const handleAdd = (event: FormEvent) => {
     event.preventDefault();
     if (!trimmedPath) return;
-    setBusy("add");
-    setError(null);
-    setStatus(null);
-    try {
+    setInspectError(null);
+    adding.start("Adding…", async () => {
       const result = await bridge.addProject(machine.id, trimmedPath, includeEnv);
       const envSummary =
         result.envFilesWritten.length > 0
@@ -65,20 +72,13 @@ function AddProject({ machine }: { machine: Machine }) {
         result.unpushedCommits > 0
           ? ` Left out ${counted(result.unpushedCommits, "commit")} not pushed to origin.`
           : "";
-      setStatus(`Added ${result.projectName} at ${result.cwd}.${unpushed}${envSummary}${failedSummary}`);
-    } catch (reason) {
-      setError(redactSecrets(String(reason)));
-    } finally {
-      setBusy(null);
-    }
+      return `Added ${result.projectName} at ${result.cwd}.${unpushed}${envSummary}${failedSummary}`;
+    });
   };
 
   return (
     <div className="panel projects-panel">
-      <div className="panel-header">
-        <h2>Add Project</h2>
-      </div>
-      <form className="sync-form" onSubmit={(e) => void handleAdd(e)} aria-busy={busy !== null}>
+      <form className="sync-form" onSubmit={handleAdd} aria-busy={busy !== null}>
         <label htmlFor={pathInputId}>
           <span>Local Git repository</span>
           <input
@@ -93,8 +93,7 @@ function AddProject({ machine }: { machine: Machine }) {
             onChange={(e) => {
               setLocalPath(e.target.value);
               setPreview(null);
-              setError(null);
-              setStatus(null);
+              clearError();
             }}
           />
         </label>
@@ -140,7 +139,7 @@ function AddProject({ machine }: { machine: Machine }) {
         </label>
       </form>
 
-      {error && <p role="alert">{error}</p>}
+      {error && <Problem onDismiss={clearError}>{error}</Problem>}
       {status && (
         <p className="sync-status" role="status">
           {status}
@@ -150,6 +149,12 @@ function AddProject({ machine }: { machine: Machine }) {
   );
 }
 
-const projects: DetailsPanel = { order: 20, Component: AddProject };
+const projects: DetailsPanel = {
+  order: 100,
+  zone: "row",
+  title: "Add Project",
+  useRow: (machine) => ({ hidden: machine.localPort === null, ...jobRow(useJob(machine.id, "project").job) }),
+  Component: AddProject,
+};
 
 export default projects;

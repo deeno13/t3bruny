@@ -133,6 +133,17 @@ describe("port-links panel", () => {
     expect(await screen.findByText("Public")).toBeTruthy();
   });
 
+  it("cancels a rename on Escape", async () => {
+    const bridge = createMockBridge();
+    vi.spyOn(bridge, "listPortLinks").mockResolvedValue([PROTECTED_LINK]);
+    const rename = vi.spyOn(bridge, "renamePortLink");
+    renderPanel(bridge);
+    await userEvent.click(await screen.findByRole("button", { name: "Rename" }));
+    await userEvent.type(screen.getByLabelText("Subdomain for port 3000"), "-two{Escape}");
+    expect(screen.queryByLabelText("Subdomain for port 3000")).toBeNull();
+    expect(rename).not.toHaveBeenCalled();
+  });
+
   it("renames a Port Link and redacts _token values from error messages", async () => {
     const bridge = createMockBridge();
     vi.spyOn(bridge, "listPortLinks").mockResolvedValue([PROTECTED_LINK]);

@@ -1,6 +1,6 @@
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { useBridge } from "../api/bridge";
-import type { Catalog, Plan, StarterPackage } from "../types";
+import type { Catalog, NewMachine, Plan, StarterPackage } from "../types";
 import { Header } from "./Header";
 
 const STARTERS: { id: StarterPackage; name: string }[] = [
@@ -16,40 +16,36 @@ const size = (plan: Plan) =>
   [plan.name, plan.vcpus && `${plan.vcpus} vCPU`, `${plan.memoryMb / 1024} GB`].filter(Boolean).join(" · ");
 
 interface Props {
+  creating: boolean;
+  /** Why the last one was not created. */
+  error: string | null;
+  onCreate: (machine: NewMachine) => void;
   onBack: () => void;
-  onCreated: (id: string) => void;
 }
 
-export function NewMachineView({ onBack, onCreated }: Props) {
+export function NewMachineView({ creating, error, onCreate, onBack }: Props) {
   const bridge = useBridge();
   const [catalog, setCatalog] = useState<Catalog | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
 
-  useEffect(() => {
-    bridge.getCatalog().then(setCatalog, (reason) => setError(String(reason)));
+  const load = useCallback(() => {
+    setCatalogError(null);
+    bridge.getCatalog().then(setCatalog, (reason) => setCatalogError(String(reason)));
   }, [bridge]);
+  useEffect(load, [load]);
 
-  const create = async (event: FormEvent<HTMLFormElement>) => {
+  const create = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const text = (field: string) => String(form.get(field) ?? "").trim();
-    setError(null);
-    setBusy(true);
-    try {
-      const { id } = await bridge.createMachine({
-        name: text("name") || null,
-        region: text("region"),
-        plan: text("plan"),
-        image: text("image"),
-        starter: (text("starter") || null) as StarterPackage | null,
-        enableT3Code: form.has("enableT3Code"),
-      });
-      onCreated(id);
-    } catch (reason) {
-      setError(String(reason));
-      setBusy(false);
-    }
+    onCreate({
+      name: text("name") || null,
+      region: text("region"),
+      plan: text("plan"),
+      image: text("image"),
+      starter: (text("starter") || null) as StarterPackage | null,
+      enableT3Code: form.has("enableT3Code"),
+    });
   };
 
   const plans = catalog?.plans.filter((plan) => plan.available) ?? [];
@@ -57,7 +53,7 @@ export function NewMachineView({ onBack, onCreated }: Props) {
     <>
       <Header title="New Machine" onBack={onBack} />
       <main>
-        {!catalog && !error && <p className="empty">Loading…</p>}
+        {!catalog && !catalogError && <p className="empty">Loading…</p>}
         {catalog && (
           <form className="new-machine" onSubmit={create}>
             <label>
@@ -112,10 +108,18 @@ export function NewMachineView({ onBack, onCreated }: Props) {
               Enable T3 Code
               <input type="checkbox" role="switch" name="enableT3Code" defaultChecked />
             </label>
-            <button type="submit" className="primary" disabled={busy}>
-              {busy ? "Creating…" : "Create Machine"}
+            <button type="submit" className="primary" disabled={creating}>
+              {creating ? "Creating…" : "Create Machine"}
             </button>
           </form>
+        )}
+        {catalogError && (
+          <div className="notice">
+            <p role="alert">{catalogError}</p>
+            <button type="button" onClick={load}>
+              Try again
+            </button>
+          </div>
         )}
         {error && <p role="alert">{error}</p>}
       </main>

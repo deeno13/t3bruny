@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { createMockBridge, mockMachine } from "../api/mock";
-import { renderApp } from "../test/render";
+import { openMachine, renderApp, toggleRow } from "../test/render";
 
 const lease = { vmId: "vm-worker-01", vmName: "worker-01", host: "mac-mini", label: "ci" };
 const unchecked = { ...lease, host: null, label: "" };
@@ -15,7 +15,7 @@ const inDialog = (name: string) => within(screen.getByRole("dialog")).getByRole(
 
 async function openDetails(bridge: ReturnType<typeof createMockBridge>, name: string) {
   await renderApp(bridge);
-  await userEvent.click(await screen.findByRole("button", { name: new RegExp(name) }));
+  await openMachine(name);
 }
 
 describe("lifecycle panel", () => {
@@ -57,6 +57,7 @@ describe("lifecycle panel", () => {
     const bridge = createMockBridge(fleet(mockMachine({ name: "calm-otter" })));
     const setLock = vi.spyOn(bridge, "setDeleteLock");
     await openDetails(bridge, "calm-otter");
+    await toggleRow("Machine");
     const lock = screen.getByRole<HTMLInputElement>("switch", { name: "Delete Lock" });
     await userEvent.click(lock);
     expect(setLock).toHaveBeenLastCalledWith("vm-calm-otter", true, false);
@@ -78,6 +79,7 @@ describe("lifecycle panel", () => {
     const bridge = createMockBridge(fleet(mockMachine({ name: "calm-otter" })));
     const remove = vi.spyOn(bridge, "deleteMachine");
     await openDetails(bridge, "calm-otter");
+    await toggleRow("Machine");
     await userEvent.click(button("Delete Machine…"));
     await userEvent.click(inDialog("Cancel"));
     expect(remove).not.toHaveBeenCalled();

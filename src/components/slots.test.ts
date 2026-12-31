@@ -7,6 +7,13 @@ it("orders slots by their order, then by file", () => {
   expect(ids).toEqual(["c.tsx", "a.tsx", "b.tsx"]);
 });
 
+it("gives every panel and section its own place", () => {
+  for (const slots of [detailsPanels, settingsSections]) {
+    const orders = slots.map((slot) => slot.order);
+    expect(new Set(orders).size, orders.join()).toBe(orders.length);
+  }
+});
+
 it("finds the slot files", () => {
   expect(detailsPanels.map((s) => s.id)).toContain("./details/overview.panel.tsx");
   expect(detailsPanels.map((s) => s.id)).toContain("./details/adopt.panel.tsx");

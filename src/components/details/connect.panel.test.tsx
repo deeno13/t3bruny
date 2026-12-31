@@ -2,7 +2,7 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { createMockBridge, mockMachine } from "../../api/mock";
-import { renderApp } from "../../test/render";
+import { openMachine, renderApp, toggleRow } from "../../test/render";
 import type { ConnectStatus } from "../../types";
 
 const managed = (machine: Partial<Parameters<typeof mockMachine>[0]> = {}) =>
@@ -25,20 +25,19 @@ const managed = (machine: Partial<Parameters<typeof mockMachine>[0]> = {}) =>
 
 const openDetails = async (bridge: ReturnType<typeof createMockBridge>) => {
   await renderApp(bridge);
-  await userEvent.click(await screen.findByRole("button", { name: /calm-otter/ }));
+  await openMachine("calm-otter");
 };
 
 describe("T3 Connect panel", () => {
   it("is hidden on Plain VMs", async () => {
     await openDetails(managed({ localPort: null, paired: false }));
-    expect(screen.queryByRole("switch", { name: "T3 Connect" })).toBeNull();
+    expect(screen.queryByText("T3 Connect")).toBeNull();
   });
 
   it("shows the scheduled-automation limitation note", async () => {
     await openDetails(managed());
-    const note = await screen.findByText(/Paused Machines do not auto-wake for scheduled automations/i);
-    expect(note.textContent).toContain("T3 Connect");
-    expect(note.textContent).toContain("Stay Awake");
+    await toggleRow("T3 Connect");
+    expect(screen.getByText("Scheduled automations run only while the Machine is running.")).toBeTruthy();
   });
 
   it("toggles T3 Connect on and off", async () => {
@@ -47,6 +46,7 @@ describe("T3 Connect panel", () => {
     const disable = vi.spyOn(bridge, "disableT3Connect");
     await openDetails(bridge);
 
+    await toggleRow("T3 Connect");
     const toggle = (await screen.findByRole("switch", { name: "T3 Connect" })) as HTMLInputElement;
     await waitFor(() => expect(toggle.disabled).toBe(false));
     expect(toggle.checked).toBe(false);
@@ -67,6 +67,7 @@ describe("T3 Connect panel", () => {
     await openDetails(bridge);
 
     expect((await screen.findByRole("alert")).textContent).toBe("No tunnel left.");
+    await toggleRow("T3 Connect");
     const toggle = screen.getByRole("switch", { name: "T3 Connect" }) as HTMLInputElement;
     expect(toggle.checked).toBe(true);
     await userEvent.click(toggle);
@@ -98,6 +99,7 @@ describe("T3 Connect panel", () => {
     };
 
     await openDetails(bridge);
+    await toggleRow("T3 Connect");
     const toggle = (await screen.findByRole("switch", { name: "T3 Connect" })) as HTMLInputElement;
     await waitFor(() => expect(toggle.disabled).toBe(false));
     await userEvent.click(toggle);
@@ -180,6 +182,7 @@ describe("T3 Connect panel", () => {
     const bridge = managed();
     bridge.enableT3Connect = () => Promise.reject("T3 Connect setup failed");
     await openDetails(bridge);
+    await toggleRow("T3 Connect");
     const toggle = (await screen.findByRole("switch", { name: "T3 Connect" })) as HTMLInputElement;
     await waitFor(() => expect(toggle.disabled).toBe(false));
     await userEvent.click(toggle);

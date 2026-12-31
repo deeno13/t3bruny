@@ -81,6 +81,33 @@ describe("snapshots panel", () => {
     expect((await screen.findByRole("alert")).textContent).toBe("the account is out of credit");
   });
 
+  it("does not say there are no Snapshots when they could not be loaded", async () => {
+    const bridge = createMockBridge();
+    vi.spyOn(bridge, "listSnapshots").mockRejectedValueOnce("Bruny could not be reached").mockResolvedValue([snapshot()]);
+    const Component = panel.Component;
+    render(
+      <BridgeProvider value={bridge}>
+        <Component machine={machine()} />
+      </BridgeProvider>,
+    );
+    expect((await screen.findByRole("alert")).textContent).toBe("Bruny could not be reached");
+    expect(screen.queryByText("No Snapshots")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("dev-golden")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("forks on Enter, but restores only by its button", async () => {
+    const bridge = renderPanel();
+    const fork = vi.spyOn(bridge, "forkFromMachine");
+    await userEvent.click(screen.getByRole("button", { name: "Instant Fork…" }));
+    await userEvent.type(within(screen.getByRole("dialog")).getByLabelText("Name"), "child{Enter}");
+    expect(fork).toHaveBeenCalledExactlyOnceWith("vm-1", { newName: "child", count: 1, enableT3Code: false });
+
+    await userEvent.click(await screen.findByRole("button", { name: "Restore dev-golden" }));
+    expect(screen.getByRole("dialog").querySelector("form")).toBeNull();
+  });
+
   it("cannot snapshot or fork a Paused Machine, but forks its Snapshots", async () => {
     const bridge = renderPanel(machine({ powerState: "paused" }));
     const fork = vi.spyOn(bridge, "forkFromSnapshot");

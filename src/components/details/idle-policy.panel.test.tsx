@@ -2,7 +2,7 @@ import { act, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { createMockBridge, mockMachine } from "../../api/mock";
-import { renderApp } from "../../test/render";
+import { openMachine, renderApp, toggleRow } from "../../test/render";
 import type { IdlePolicy } from "../../types";
 
 const machine = mockMachine({ name: "calm-otter", powerState: "running" });
@@ -27,8 +27,8 @@ async function openDetails(idlePolicy: IdlePolicy) {
     idlePolicy,
   });
   await renderApp(bridge);
-  await userEvent.click(await screen.findByRole("button", { name: /calm-otter/ }));
-  await screen.findByText("Stay Awake");
+  await openMachine("calm-otter");
+  await toggleRow("Idle");
   return bridge;
 }
 

@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { createMockBridge, mockMachine } from "../../api/mock";
-import { renderApp } from "../../test/render";
+import { findMachine, openMachine, renderApp, toggleRow } from "../../test/render";
 
 const managed = (machine: Partial<Parameters<typeof mockMachine>[0]> = {}) =>
   createMockBridge({
@@ -15,7 +15,7 @@ const managed = (machine: Partial<Parameters<typeof mockMachine>[0]> = {}) =>
 const button = (name: string) => screen.getByRole("button", { name });
 const openDetails = async (bridge: ReturnType<typeof createMockBridge>) => {
   await renderApp(bridge);
-  await userEvent.click(await screen.findByRole("button", { name: /calm-otter/ }));
+  await openMachine("calm-otter");
 };
 
 describe("T3 access panel", () => {
@@ -23,7 +23,7 @@ describe("T3 access panel", () => {
     const bridge = managed({ cacheStale: true, latestThread: "t1" });
     const refresh = vi.spyOn(bridge, "wakeAndRefresh");
     await renderApp(bridge);
-    const row = await screen.findByRole("button", { name: /calm-otter/ });
+    const row = await findMachine("calm-otter");
     expect(row.textContent).toContain("May be stale");
     await userEvent.click(row);
     expect(screen.getByText("Cached · may be stale")).toBeTruthy();
@@ -36,7 +36,7 @@ describe("T3 access panel", () => {
 
   it("says that no chat is cached", async () => {
     await renderApp(managed({ cacheStale: true, latestThread: null }));
-    const row = await screen.findByRole("button", { name: /calm-otter/ });
+    const row = await findMachine("calm-otter");
     expect(row.textContent).toContain("No chats cached");
     await userEvent.click(row);
     expect(screen.getByText("No chats cached yet")).toBeTruthy();
@@ -80,7 +80,7 @@ describe("T3 access panel", () => {
       ],
     });
     await renderApp(bridge);
-    const row = await screen.findByRole("button", { name: /calm-otter/ });
+    const row = await findMachine("calm-otter");
     expect(row.textContent).toContain("Message not delivered");
     await user.click(row);
     const [refused, waiting] = screen.getAllByRole("group", { name: "Message not delivered" });
@@ -107,6 +107,7 @@ describe("T3 access panel", () => {
 
 it("says what to remove in T3 Code once a paired Machine is deleted", async () => {
   await openDetails(managed());
+  await toggleRow("Machine");
   await userEvent.click(button("Delete Machine…"));
   await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
   const notice = await screen.findByRole("group", { name: "Remove calm-otter from T3 Code" });

@@ -1,18 +1,45 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useBridge, useTopic } from "../../api/bridge";
 import { BILLING_URL } from "../../format";
 import type { BillingSettings, Currency } from "../../types";
 import type { SettingsSection } from "../slots";
 
-const parseNum = (raw: string, fallback: number): number => {
-  const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
-};
+interface AmountProps {
+  label: string;
+  name: string;
+  value: number;
+  step: string;
+  onSave: (value: number) => void;
+}
 
-const parseIntCap = (raw: string, fallback: number): number => {
-  const n = Math.floor(Number(raw));
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
-};
+/** Saved on Enter or on leaving the field. One left empty or not valid goes back to what is saved. */
+function Amount({ label, name, value, step, onSave }: AmountProps) {
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (input.current) input.current.value = String(value);
+  }, [value]);
+  const save = (field: HTMLInputElement) => {
+    const typed = field.value.trim() === "" ? Number.NaN : Number(field.value);
+    const next = step === "1" ? Math.floor(typed) : typed;
+    if (Number.isFinite(next) && next >= 0 && next !== value) onSave(next);
+    else field.value = String(value);
+  };
+  return (
+    <label className="setting-row">
+      {label}
+      <input
+        ref={input}
+        type="number"
+        step={step}
+        min="0"
+        aria-label={name}
+        defaultValue={value}
+        onBlur={(event) => save(event.currentTarget)}
+        onKeyDown={(event) => event.key === "Enter" && save(event.currentTarget)}
+      />
+    </label>
+  );
+}
 
 function Billing() {
   const bridge = useBridge();
@@ -50,93 +77,63 @@ function Billing() {
           <option value="MYR">MYR</option>
         </select>
       </label>
-
-      <label className="setting-row">
-        USD → MYR
-        <input
-          type="number"
-          step="0.01"
-          min="0"
-          aria-label="USD to MYR rate"
-          value={billing.usdToMyr}
-          onChange={(event) => save({ usdToMyr: parseNum(event.target.value, billing.usdToMyr) })}
-        />
-      </label>
-
-      <div className="rates-group">
-        {plans.map((plan) => (
-          <label key={plan} className="setting-row">
-            <span>{plan} (USD/hr)</span>
-            <input
-              type="number"
-              step="0.001"
-              min="0"
-              aria-label={`${plan} hourly USD rate`}
-              value={billing.hourlyRatesUsd[plan]}
-              onChange={(event) =>
-                save({
-                  hourlyRatesUsd: {
-                    ...billing.hourlyRatesUsd,
-                    [plan]: parseNum(event.target.value, billing.hourlyRatesUsd[plan]),
-                  },
-                })
-              }
-            />
-          </label>
-        ))}
-        <label className="setting-row">
-          <span>Default (USD/hr)</span>
-          <input
-            type="number"
-            step="0.001"
-            min="0"
-            aria-label="Default hourly USD rate"
-            value={billing.fallbackHourlyRateUsd}
-            onChange={(event) =>
-              save({ fallbackHourlyRateUsd: parseNum(event.target.value, billing.fallbackHourlyRateUsd) })
-            }
-          />
-        </label>
-      </div>
-
+      <Amount
+        label="USD → MYR"
+        name="USD to MYR rate"
+        value={billing.usdToMyr}
+        step="0.01"
+        onSave={(usdToMyr) => save({ usdToMyr })}
+      />
       <label className="setting-row">
         Show Trial quota gauge
         <input
           type="checkbox"
+          role="switch"
           checked={billing.showQuotaGauge}
           onChange={(event) => save({ showQuotaGauge: event.target.checked })}
         />
       </label>
+      <Amount
+        label="Max VMs"
+        name="Max VMs"
+        value={billing.maxVms}
+        step="1"
+        onSave={(maxVms) => save({ maxVms })}
+      />
+      <Amount
+        label="Max RAM (GB)"
+        name="Max running RAM GB"
+        value={billing.maxRunningRamGb}
+        step="1"
+        onSave={(maxRunningRamGb) => save({ maxRunningRamGb })}
+      />
 
-      <label className="setting-row">
-        Max VMs
-        <input
-          type="number"
-          step="1"
-          min="0"
-          aria-label="Max VMs"
-          value={billing.maxVms}
-          onChange={(event) => save({ maxVms: parseIntCap(event.target.value, billing.maxVms) })}
+      <details className="rates">
+        <summary>Hourly rates (USD)</summary>
+        {plans.map((plan) => (
+          <Amount
+            key={plan}
+            label={plan}
+            name={`${plan} hourly USD rate`}
+            value={billing.hourlyRatesUsd[plan]}
+            step="0.001"
+            onSave={(rate) => save({ hourlyRatesUsd: { ...billing.hourlyRatesUsd, [plan]: rate } })}
+          />
+        ))}
+        <Amount
+          label="Default"
+          name="Default hourly USD rate"
+          value={billing.fallbackHourlyRateUsd}
+          step="0.001"
+          onSave={(fallbackHourlyRateUsd) => save({ fallbackHourlyRateUsd })}
         />
-      </label>
-
-      <label className="setting-row">
-        Max RAM (GB)
-        <input
-          type="number"
-          step="1"
-          min="0"
-          aria-label="Max running RAM GB"
-          value={billing.maxRunningRamGb}
-          onChange={(event) => save({ maxRunningRamGb: parseIntCap(event.target.value, billing.maxRunningRamGb) })}
-        />
-      </label>
+      </details>
 
       {error && <p role="alert">{error}</p>}
     </div>
   );
 }
 
-const billing: SettingsSection = { order: 10, Component: Billing };
+const billing: SettingsSection = { order: 40, Component: Billing };
 
 export default billing;

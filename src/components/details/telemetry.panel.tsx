@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useBridge } from "../../api/bridge";
 import { formatPercent } from "../../format";
-import type { MetricPoint, MetricsSnapshot } from "../../types";
+import type { Machine, MetricPoint, MetricsSnapshot } from "../../types";
 import type { DetailsPanel } from "../slots";
 
 const WIDTH = 180;
@@ -24,12 +24,13 @@ function sparklinePoints(points: MetricPoint[]): string {
     .join(" ");
 }
 
-function SparkRow({ label, points }: { label: string; points: MetricPoint[] }) {
+function Spark({ label, points }: { label: string; points: MetricPoint[] }) {
   const latest = points.at(-1);
   const poly = sparklinePoints(points);
   return (
-    <div className="spark-row">
+    <div className="spark">
       <span className="spark-label">{label}</span>
+      <span className="spark-value">{latest ? formatPercent(latest.value) : "—"}</span>
       <svg
         className="sparkline"
         viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
@@ -39,24 +40,26 @@ function SparkRow({ label, points }: { label: string; points: MetricPoint[] }) {
       >
         {poly && <polyline points={poly} />}
       </svg>
-      <span className="spark-value">{latest ? formatPercent(latest.value) : "—"}</span>
     </div>
   );
 }
 
-function Telemetry({ machine }: { machine: { id: string; powerState: string } }) {
+function Telemetry({ machine }: { machine: Machine }) {
+  return machine.powerState === "running" && <LiveMetrics key={machine.id} vmId={machine.id} />;
+}
+
+function LiveMetrics({ vmId }: { vmId: string }) {
   const bridge = useBridge();
   const [snapshot, setSnapshot] = useState<MetricsSnapshot | null>(null);
 
   useEffect(() => {
     let active = true;
-    setSnapshot(null);
     const unsubscribe = bridge.subscribe("telemetry", (next) => {
-      if (active && next && next.vmId === machine.id) setSnapshot(next);
+      if (active && next && next.vmId === vmId) setSnapshot(next);
     });
-    bridge.watchVmMetrics(machine.id).then(
+    bridge.watchVmMetrics(vmId).then(
       (cached) => {
-        if (active && cached && cached.vmId === machine.id) setSnapshot(cached);
+        if (active && cached && cached.vmId === vmId) setSnapshot(cached);
       },
       () => {},
     );
@@ -65,35 +68,20 @@ function Telemetry({ machine }: { machine: { id: string; powerState: string } })
       unsubscribe();
       void bridge.watchVmMetrics(null);
     };
-  }, [bridge, machine.id]);
-
-  const cpu = snapshot?.metrics.cpu ?? [];
-  const ram = snapshot?.metrics.ram ?? [];
-  const disk = snapshot?.metrics.disk ?? [];
-  const hasAny = cpu.length > 0 || ram.length > 0 || disk.length > 0;
+  }, [bridge, vmId]);
 
   return (
-    <div className="panel">
-      <div className="panel-header">
-        <h2>Telemetry</h2>
-        <span className="panel-meta">15m</span>
+    <>
+      <div className="spark-grid" title="Last 15 minutes">
+        <Spark label="CPU" points={snapshot?.metrics.cpu ?? []} />
+        <Spark label="RAM" points={snapshot?.metrics.ram ?? []} />
+        <Spark label="Disk" points={snapshot?.metrics.disk ?? []} />
       </div>
       {snapshot?.error && <p role="alert">{snapshot.error}</p>}
-      {hasAny ? (
-        <div className="spark-grid">
-          <SparkRow label="CPU" points={cpu} />
-          <SparkRow label="RAM" points={ram} />
-          <SparkRow label="Disk" points={disk} />
-        </div>
-      ) : (
-        <p className="panel-empty">
-          {machine.powerState === "paused" ? "Paused — no live metrics" : "Waiting for metrics…"}
-        </p>
-      )}
-    </div>
+    </>
   );
 }
 
-const telemetry: DetailsPanel = { order: 10, Component: Telemetry };
+const telemetry: DetailsPanel = { order: 50, zone: "live", Component: Telemetry };
 
 export default telemetry;

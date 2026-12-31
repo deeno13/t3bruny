@@ -8,9 +8,10 @@ import { detailsPanels } from "../slots";
 import syncPanel from "./sync.panel";
 
 function renderPanel(bridge = createMockBridge(), machine = mockMachine({ name: "calm-otter" })) {
-  const Component = syncPanel.Component;
+  const { Component, Attention } = syncPanel;
   return render(
     <BridgeProvider value={bridge}>
+      {Attention && <Attention machine={machine} />}
       <Component machine={machine} />
     </BridgeProvider>,
   );
@@ -179,7 +180,10 @@ describe("folder sync panel", () => {
     const bridge = createMockBridge({
       pulls: { "vm-calm-otter": { kind: "running" }, "vm-worker-01": question("other", 9, []) },
     });
-    const confirm = vi.spyOn(bridge, "confirmPull");
+    let fail!: (reason: string) => void;
+    const confirm = vi
+      .spyOn(bridge, "confirmPull")
+      .mockReturnValue(new Promise((_, reject) => (fail = reject)));
     const page = renderPanel(bridge);
     expect((await screen.findByRole("button", { name: "Pulling…" })).hasAttribute("disabled")).toBe(true);
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -194,6 +198,7 @@ describe("folder sync panel", () => {
 
     again.unmount();
     bridge.send("pulls", { "vm-calm-otter": { kind: "failed", error: "the Machine is gone" } });
+    fail("the Machine is gone");
     renderPanel(bridge);
     expect((await screen.findByRole("alert")).textContent).toBe("the Machine is gone");
   });

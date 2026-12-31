@@ -17,6 +17,7 @@ function Launchers({ machine }: { machine: Machine }) {
   const [consentIde, setConsentIde] = useState<Ide | null>(null);
 
   const run = async (key: string, action: () => Promise<void>) => {
+    if (busy) return;
     setError(null);
     setBusy(key);
     try {
@@ -44,23 +45,23 @@ function Launchers({ machine }: { machine: Machine }) {
       <div className="actions">
         <button
           type="button"
-          disabled={disabled}
+          aria-disabled={disabled}
           onClick={() => void run("terminal", () => bridge.launchTerminal(machine.id))}
         >
           Terminal
         </button>
+        <button type="button" aria-disabled={disabled} onClick={() => void openIde("vscode", false)}>
+          VS Code
+        </button>
+        <button type="button" aria-disabled={disabled} onClick={() => void openIde("cursor", false)}>
+          Cursor
+        </button>
         <button
           type="button"
-          disabled={disabled}
+          aria-disabled={disabled}
           onClick={() => void run("desktop", async () => void (await bridge.launchBrunyDesktop(machine.id)))}
         >
           Bruny Desktop
-        </button>
-        <button type="button" disabled={disabled} onClick={() => void openIde("cursor", false)}>
-          Cursor
-        </button>
-        <button type="button" disabled={disabled} onClick={() => void openIde("vscode", false)}>
-          VS Code
         </button>
       </div>
       {error && <p role="alert">{error}</p>}
@@ -82,6 +83,6 @@ function Launchers({ machine }: { machine: Machine }) {
   );
 }
 
-const launchers: DetailsPanel = { order: 5, Component: Launchers };
+const launchers: DetailsPanel = { order: 40, zone: "actions", Component: Launchers };
 
 export default launchers;

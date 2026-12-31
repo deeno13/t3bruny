@@ -1,9 +1,9 @@
-import { act, fireEvent, screen, within } from "@testing-library/react";
+import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "./api/mock";
-import { BILLING_URL } from "./format";
-import { renderApp } from "./test/render";
+import { BILLING_URL, formatShortTime } from "./format";
+import { openMachine, renderApp, toggleRow } from "./test/render";
 
 describe("summary strip", () => {
   it("shows Est. spend, billing link, and Trial quota gauge", async () => {
@@ -56,25 +56,29 @@ describe("machine telemetry & activity panels", () => {
     const watch = vi.spyOn(bridge, "watchVmMetrics");
     await renderApp(bridge);
 
-    await userEvent.click(await screen.findByRole("button", { name: /calm-otter/ }));
+    await openMachine("calm-otter");
     expect(watch).toHaveBeenCalledWith("vm-calm-otter");
     expect(await screen.findByRole("img", { name: "CPU 15-minute utilization 45%" })).toBeTruthy();
     expect(screen.getByRole("img", { name: "RAM 15-minute utilization 62%" })).toBeTruthy();
     expect(screen.getByRole("img", { name: "Disk 15-minute utilization 31%" })).toBeTruthy();
 
+    await toggleRow("Activity");
     const feed = await screen.findByRole("list", { name: "Activity Feed" });
-    expect(feed.textContent).toContain("vm.start.succeeded · calm-otter");
+    expect(feed.textContent).toContain("Woke");
 
     await userEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(watch).toHaveBeenCalledWith(null);
   });
 
-  it("shows paused empty state gracefully when no metrics exist", async () => {
+  it("asks for no metrics while the Machine is Paused", async () => {
     const bridge = createMockBridge();
+    const watch = vi.spyOn(bridge, "watchVmMetrics");
     await renderApp(bridge);
 
-    await userEvent.click(await screen.findByRole("button", { name: /worker-02/ }));
-    expect(await screen.findByText("Paused — no live metrics")).toBeTruthy();
+    await openMachine("worker-02");
+    expect(screen.queryByText("CPU")).toBeNull();
+    expect(watch).not.toHaveBeenCalled();
+    await toggleRow("Activity");
     expect(await screen.findByText("No recent activity")).toBeTruthy();
   });
 
@@ -82,8 +86,8 @@ describe("machine telemetry & activity panels", () => {
     const bridge = createMockBridge();
     await renderApp(bridge);
 
-    await userEvent.click(await screen.findByRole("button", { name: /calm-otter/ }));
-    expect(await screen.findByText("Waiting for metrics…")).toBeTruthy();
+    await openMachine("calm-otter");
+    expect(screen.getByRole("img", { name: "CPU 15-minute utilization" })).toBeTruthy();
 
     act(() =>
       bridge.send("telemetry", {
@@ -112,13 +116,18 @@ describe("billing settings", () => {
     await userEvent.selectOptions(currency, "MYR");
 
     const fxInput = screen.getByLabelText<HTMLInputElement>("USD to MYR rate");
-    fireEvent.change(fxInput, { target: { value: "5" } });
+    await userEvent.clear(fxInput);
+    await userEvent.type(fxInput, "5{Enter}");
 
+    await toggleRow("Hourly rates (USD)");
     const rateInput = screen.getByLabelText<HTMLInputElement>("medium-8g hourly USD rate");
-    fireEvent.change(rateInput, { target: { value: "0.08" } });
+    await userEvent.clear(rateInput);
+    await userEvent.type(rateInput, "0.08");
+    await userEvent.tab();
 
     const maxVmsInput = screen.getByLabelText<HTMLInputElement>("Max VMs");
-    fireEvent.change(maxVmsInput, { target: { value: "5" } });
+    await userEvent.clear(maxVmsInput);
+    await userEvent.type(maxVmsInput, "5");
 
     const showQuota = screen.getByLabelText<HTMLInputElement>("Show Trial quota gauge");
     await userEvent.click(showQuota);
@@ -137,5 +146,44 @@ describe("billing settings", () => {
     const strip = await screen.findByLabelText("Usage and estimated spend");
     expect(strip.textContent).toContain("Est. RM 0.70 today · RM 6.30 mo");
     expect(within(strip).queryByLabelText("Trial quota")).toBeNull();
+  });
+
+  it("stays in a field saved with Enter", async () => {
+    const bridge = createMockBridge();
+    await renderApp(bridge);
+    await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const maxVms = await screen.findByLabelText<HTMLInputElement>("Max VMs");
+    await userEvent.type(maxVms, "0{Enter}");
+    expect((await bridge.get("settings")).billing.maxVms).toBe(30);
+    expect(document.activeElement).toBe(screen.getByLabelText("Max VMs"));
+  });
+
+  it("goes back to the saved amount when a field is left empty, but takes a typed 0", async () => {
+    const bridge = createMockBridge();
+    const update = vi.spyOn(bridge, "updateSettings");
+    await renderApp(bridge);
+    await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const maxVms = await screen.findByLabelText<HTMLInputElement>("Max VMs");
+
+    await userEvent.clear(maxVms);
+    await userEvent.tab();
+    expect(maxVms.value).toBe("3");
+    expect(update).not.toHaveBeenCalled();
+
+    await userEvent.clear(maxVms);
+    await userEvent.type(maxVms, "0");
+    await userEvent.tab();
+    expect((await bridge.get("settings")).billing.maxVms).toBe(0);
+  });
+});
+
+describe("formatShortTime", () => {
+  it("names the day unless it is today", () => {
+    const now = new Date();
+    const today = formatShortTime(now.toISOString());
+    const earlier = formatShortTime(new Date(now.getTime() - 3 * 24 * 60 * 60_000).toISOString());
+    expect(today).toBe(now.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }));
+    expect(earlier).not.toBe(today);
+    expect(earlier).toContain(today);
   });
 });

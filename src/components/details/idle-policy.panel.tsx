@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { useBridge, useTopic } from "../../api/bridge";
+import { formatShortTime } from "../../format";
 import type { Machine } from "../../types";
-import type { DetailsPanel } from "../slots";
+import type { DetailsPanel, RowState } from "../slots";
 
 const IDLE_CHOICES = [10, 15, 30, 60];
 const DURATIONS = [
@@ -62,9 +63,6 @@ function IdlePolicyPanel({ machine }: { machine: Machine }) {
 
   return (
     <div className="panel">
-      <div className="panel-header">
-        <h2>Idle</h2>
-      </div>
       {policy.effectivePlan === "workAndCompany" && (
         <label className="setting-row">
           Native Idle Pause
@@ -115,6 +113,26 @@ function IdlePolicyPanel({ machine }: { machine: Machine }) {
   );
 }
 
-const idlePolicy: DetailsPanel = { order: 15, Component: IdlePolicyPanel };
+/** What happens to the Machine when it is left alone. */
+function useIdleRow({ id }: Machine): RowState {
+  const policy = useTopic("idlePolicy");
+  const settings = useTopic("settings");
+  const until = policy?.stayAwake[id]?.until;
+  if (until) return { value: `Awake until ${formatShortTime(until)}` };
+  if (policy?.effectivePlan !== "workAndCompany") {
+    return settings ? { value: `Nudge after ${settings.idleNudgeMinutes}m` } : {};
+  }
+  const minutes = policy.idlePauseMinutes[id] ?? null;
+  if (minutes === null) return { value: "Account default" };
+  return { value: minutes === 0 ? "Never pauses" : `Pause after ${minutes}m` };
+}
+
+const idlePolicy: DetailsPanel = {
+  order: 60,
+  zone: "row",
+  title: "Idle",
+  useRow: useIdleRow,
+  Component: IdlePolicyPanel,
+};
 
 export default idlePolicy;

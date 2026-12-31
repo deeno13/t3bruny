@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useBridge } from "../../api/bridge";
 import type { ForkOptions, Machine, Snapshot } from "../../types";
 import { ConfirmDialog } from "../ConfirmDialog";
+import { jobRow, useJob } from "../jobs";
+import { Problem } from "../Problem";
 import type { DetailsPanel } from "../slots";
 
 /** What is forked: this Machine, or one of the Snapshots. */
@@ -31,39 +33,35 @@ function Snapshots({ machine }: { machine: Machine }) {
   /** As typed, so it can be empty or out of range while it is edited. */
   const [forkCount, setForkCount] = useState("1");
   const count = Number(forkCount);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [done, setDone] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const { job, running: busy, error, start, clear } = useJob(id, "snapshots");
 
   const load = useCallback(async () => {
+    setLoadError(null);
     try {
       setSnapshots(await bridge.listSnapshots());
     } catch (reason) {
-      setSnapshots((known) => known ?? []);
-      setError(String(reason));
+      setLoadError(String(reason));
     }
   }, [bridge]);
 
-  useEffect(() => void load(), [load]);
+  // Once when first shown, then after each job, also one that began before this was shown.
+  const loaded = useRef(false);
+  useEffect(() => {
+    if (busy && loaded.current) return;
+    loaded.current = true;
+    void load();
+  }, [load, busy]);
 
   /** `work` answers what to say once it is done. */
-  const run = async (doing: string, work: () => Promise<string>) => {
+  const run = (doing: string, work: () => Promise<string>) => {
     setAsking(null);
-    setError(null);
-    setDone(null);
-    setBusy(doing);
-    try {
-      setDone(await work());
-    } catch (reason) {
-      setError(String(reason));
-    }
-    await load();
-    setBusy(null);
+    start(doing, work);
   };
 
   const create = (event: React.FormEvent) => {
     event.preventDefault();
-    void run("Creating Snapshot…", async () => {
+    run("Creating Snapshot…", async () => {
       const created = await bridge.createSnapshot(id, name.trim() || null, description.trim() || null);
       setName("");
       setDescription("");
@@ -72,7 +70,7 @@ function Snapshots({ machine }: { machine: Machine }) {
   };
 
   const forkFrom = (snapshot: Snapshot | null) =>
-    void run("Forking…", async () => {
+    run("Forking…", async () => {
       const options = { ...fork, newName: fork.newName?.trim() || null, count };
       const made = snapshot
         ? await bridge.forkFromSnapshot(snapshot.id, options)
@@ -81,7 +79,7 @@ function Snapshots({ machine }: { machine: Machine }) {
     });
 
   const restore = (snapshot: Snapshot) =>
-    void run("Restoring…", async () => {
+    run("Restoring…", async () => {
       await bridge.restoreSnapshot(id, snapshot.id, true);
       return `Restored to ${title(snapshot)}`;
     });
@@ -95,8 +93,7 @@ function Snapshots({ machine }: { machine: Machine }) {
   return (
     <div className="panel snapshots">
       <div className="panel-header">
-        <h2>Snapshots</h2>
-        <button type="button" disabled={busy !== null || !running} onClick={() => askToFork(null)}>
+        <button type="button" disabled={busy || !running} onClick={() => askToFork(null)}>
           Instant Fork…
         </button>
       </div>
@@ -107,7 +104,7 @@ function Snapshots({ machine }: { machine: Machine }) {
           placeholder="Name (optional)"
           maxLength={80}
           value={name}
-          disabled={busy !== null}
+          disabled={busy}
           onChange={(e) => setName(e.target.value)}
         />
         <input
@@ -115,20 +112,28 @@ function Snapshots({ machine }: { machine: Machine }) {
           placeholder="Description (optional)"
           maxLength={500}
           value={description}
-          disabled={busy !== null}
+          disabled={busy}
           onChange={(e) => setDescription(e.target.value)}
         />
-        <button type="submit" disabled={busy !== null || !running}>
+        <button type="submit" disabled={busy || !running}>
           Create Snapshot
         </button>
       </form>
 
-      {busy && <p role="status">{busy}</p>}
-      {done && <p role="status">{done}</p>}
-      {error && <p role="alert">{error}</p>}
+      {job?.state === "running" && <p role="status">{job.doing}</p>}
+      {job?.state === "done" && <p role="status">{job.result}</p>}
+      {error && <Problem onDismiss={clear}>{error}</Problem>}
 
+      {loadError && (
+        <div className="notice">
+          <p role="alert">{loadError}</p>
+          <button type="button" onClick={() => void load()}>
+            Try again
+          </button>
+        </div>
+      )}
       {snapshots === null ? (
-        <p className="panel-empty">Loading…</p>
+        !loadError && <p className="panel-empty">Loading…</p>
       ) : snapshots.length === 0 ? (
         <p className="panel-empty">No Snapshots</p>
       ) : (
@@ -148,7 +153,7 @@ function Snapshots({ machine }: { machine: Machine }) {
                   <button
                     type="button"
                     aria-label={`Fork ${title(snapshot)}`}
-                    disabled={busy !== null}
+                    disabled={busy}
                     onClick={() => askToFork(snapshot)}
                   >
                     Fork…
@@ -157,7 +162,7 @@ function Snapshots({ machine }: { machine: Machine }) {
                     <button
                       type="button"
                       aria-label={`Restore ${title(snapshot)}`}
-                      disabled={busy !== null || !restorable}
+                      disabled={busy || !restorable}
                       onClick={() => setAsking({ about: "restore", snapshot })}
                     >
                       Restore…
@@ -233,7 +238,10 @@ function Snapshots({ machine }: { machine: Machine }) {
 }
 
 const snapshots: DetailsPanel = {
-  order: 30,
+  order: 90,
+  zone: "row",
+  title: "Snapshots",
+  useRow: ({ id }) => jobRow(useJob(id, "snapshots").job),
   Component: ({ machine }) => <Snapshots key={machine.id} machine={machine} />,
 };
 

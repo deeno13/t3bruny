@@ -125,5 +125,8 @@ describe("add project panel", () => {
     expect(alert.textContent).toContain("gh auth login");
     expect(alert.textContent).not.toContain("abx_secret_99");
     expect(alert.textContent).toContain("abx_[redacted]");
+
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

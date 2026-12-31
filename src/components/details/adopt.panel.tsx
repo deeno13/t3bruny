@@ -1,7 +1,7 @@
-import { useState } from "react";
 import { useBridge, useTopic } from "../../api/bridge";
 import type { Machine, ProvisioningStep } from "../../types";
-import { ConfirmDialog } from "../ConfirmDialog";
+import { useJob } from "../jobs";
+import { Problem } from "../Problem";
 import type { DetailsPanel } from "../slots";
 
 const STEPS: Record<ProvisioningStep, string> = {
@@ -11,81 +11,49 @@ const STEPS: Record<ProvisioningStep, string> = {
   finishing: "Finishing T3 Code setup…",
 };
 
-function Adopt({ machine }: { machine: Machine }) {
+/** Sets up T3 Code on a Machine, or changes the version of its server. */
+export function useT3CodeSetup({ id, powerState }: Machine) {
   const bridge = useBridge();
   const provisioning = useTopic("provisioning");
-  const [waking, setWaking] = useState(false);
-  const [asking, setAsking] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
-  const { id, name, powerState, t3ServerVersion } = machine;
-  const managed = machine.localPort !== null;
+  const { job, running, error, start, clear } = useJob<void>(id, "enable");
   const progress = provisioning?.machines.find((m) => m.vmId === id);
-  const running = progress && !progress.error;
-  const error = progress?.error ?? failure;
-  const desktop = provisioning?.desktopVersion;
-
-  const enable = async (switchVersion: boolean) => {
-    setAsking(false);
-    setFailure(null);
-    try {
-      if (powerState === "paused") {
-        setWaking(true);
-        await bridge.wakeMachine(id);
-      }
-      await bridge.enableT3Code(id, switchVersion);
-    } catch (reason) {
-      setFailure(String(reason));
-    } finally {
-      setWaking(false);
-    }
+  return {
+    desktopVersion: provisioning?.desktopVersion ?? null,
+    step: progress && !progress.error ? STEPS[progress.step] : null,
+    /** Kept by the backend until the next setup. */
+    setupError: progress?.error ?? null,
+    error,
+    clear,
+    running,
+    doing: job?.state === "running" ? job.doing : null,
+    enable: (switchVersion: boolean) =>
+      start(powerState === "paused" ? "Waking…" : "Enabling…", async () => {
+        if (powerState === "paused") await bridge.wakeMachine(id);
+        await bridge.enableT3Code(id, switchVersion);
+      }),
   };
+}
 
+function EnableT3Code({ machine }: { machine: Machine }) {
+  const { step, running, doing, enable } = useT3CodeSetup(machine);
+  const { powerState } = machine;
+  if (machine.localPort !== null || step) return null;
+  const busy = running || (powerState !== "running" && powerState !== "paused");
   return (
-    <div className="adopt">
-      {managed && t3ServerVersion && (
-        <dl className="facts">
-          <dt>T3 server</dt>
-          <dd>{t3ServerVersion}</dd>
-        </dl>
-      )}
-      {running ? (
-        <p role="status">{STEPS[progress.step]}</p>
-      ) : (
-        <>
-          {!managed && (
-            <button
-              type="button"
-              className={powerState === "paused" ? undefined : "primary"}
-              disabled={waking || (powerState !== "running" && powerState !== "paused")}
-              onClick={() => void enable(false)}
-            >
-              {waking ? "Waking…" : powerState === "paused" ? "Wake and Enable T3 Code" : "Enable T3 Code"}
-            </button>
-          )}
-          {managed && powerState === "running" && desktop && desktop !== t3ServerVersion && (
-            <button type="button" onClick={() => setAsking(true)}>
-              Match T3 Code Desktop…
-            </button>
-          )}
-          {error && <p role="alert">{error}</p>}
-        </>
-      )}
-      {asking && (
-        <ConfirmDialog
-          title={`Switch the T3 server on ${name}?`}
-          confirm="Switch"
-          onConfirm={() => void enable(true)}
-          onCancel={() => setAsking(false)}
-        >
-          <p>
-            It restarts with {desktop}, the version of T3 Code Desktop on this computer.
-          </p>
-        </ConfirmDialog>
-      )}
-    </div>
+    <button type="button" className="primary" aria-disabled={busy} onClick={() => busy || enable(false)}>
+      {doing ?? (powerState === "paused" ? "Wake and Enable T3 Code" : "Enable T3 Code")}
+    </button>
   );
 }
 
-const adopt: DetailsPanel = { order: 5, Component: Adopt };
+function SetupProgress({ machine }: { machine: Machine }) {
+  const { step, setupError, error, clear } = useT3CodeSetup(machine);
+  if (step) return <p role="status">{step}</p>;
+  // The job fails with the setup's own error, or with a newer one, as when the Machine could not wake.
+  if (error && error !== setupError) return <Problem onDismiss={clear}>{error}</Problem>;
+  return setupError && <p role="alert">{setupError}</p>;
+}
+
+const adopt: DetailsPanel = { order: 10, zone: "actions", Component: EnableT3Code, Attention: SetupProgress };
 
 export default adopt;

@@ -78,15 +78,16 @@ button {
   background: var(--field);
 }
 
-button:hover:not(:disabled):not(.primary):not(.danger):not(.link) {
+button:hover:not(:disabled, [aria-disabled="true"]):not(.primary):not(.danger):not(.link) {
   background: var(--hover);
 }
 
-button:active:not(:disabled) {
+button:active:not(:disabled, [aria-disabled="true"]) {
   background: var(--hover);
 }
 
 button:disabled,
+button[aria-disabled="true"],
 input:disabled {
   opacity: 0.5;
 }
@@ -182,6 +183,7 @@ code {
 
 .header h1 {
   flex: 1;
+  outline: none;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -206,7 +208,7 @@ code {
   padding: 0;
 }
 
-.icon-button:hover,
+.icon-button:hover:not([aria-disabled="true"]),
 .machine:hover {
   background: var(--hover);
 }
@@ -244,12 +246,11 @@ main {
   }
 }
 
-section:empty,
-section:has(> .adopt:empty) {
+section:empty {
   display: none;
 }
 
-section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .adopt:empty)) {
+section:not(:empty) ~ section:not(:empty) {
   border-top: 1px solid var(--line);
 }
 
@@ -260,7 +261,40 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
   user-select: text;
 }
 
+/* A message with what to do about it. */
+.notice,
+.problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 8px 16px;
+}
+
+.problem {
+  flex-wrap: nowrap;
+  align-items: baseline;
+}
+
+.notice > button,
+.problem > button {
+  flex: none;
+}
+
+.notice > :first-child,
+.problem > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+:is(.notice, .problem, .attention, .panel) [role="alert"] {
+  padding: 0;
+}
+
 .empty {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
   padding: 48px 16px;
   color: var(--muted);
   text-align: center;
@@ -298,11 +332,32 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
   border-top: 1px solid var(--line);
 }
 
-.machine {
+.machine-row {
   display: flex;
   align-items: center;
+  padding-right: 4px;
+}
+
+.machine-row .icon-button {
+  flex: none;
+  color: var(--muted);
+}
+
+.machine-row .icon-button:hover:not([aria-disabled="true"]) {
+  color: var(--text);
+}
+
+.machines .problem {
+  padding: 2px 10px 8px;
+  font-size: 12px;
+}
+
+.machine {
+  display: flex;
+  flex: 1;
+  align-items: center;
   gap: 12px;
-  width: 100%;
+  min-width: 0;
   min-height: 34px;
   padding: 0 10px;
   text-align: start;
@@ -346,15 +401,10 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
   background: currentColor;
 }
 
-.power-other::first-letter {
-  text-transform: uppercase;
-}
-
 .facts {
   display: grid;
   grid-template-columns: auto 1fr;
   gap: 6px 16px;
-  padding: 12px 16px;
 }
 
 .facts dt {
@@ -362,20 +412,9 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
 }
 
 .facts dd {
+  overflow-wrap: anywhere;
   text-align: end;
   user-select: text;
-}
-
-.setting {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 44px;
-  padding: 0 16px;
-}
-
-.setting input {
-  accent-color: var(--accent);
 }
 
 .onboarding {
@@ -437,11 +476,11 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
   color: #fff;
 }
 
-.primary:hover:not(:disabled) {
+.primary:hover:not(:disabled, [aria-disabled="true"]) {
   filter: brightness(1.06);
 }
 
-.primary:active:not(:disabled) {
+.primary:active:not(:disabled, [aria-disabled="true"]) {
   background: var(--accent);
   filter: brightness(0.9);
 }
@@ -459,55 +498,56 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
   text-underline-offset: 2px;
 }
 
-.lifecycle .actions {
-  display: flex;
-  gap: 8px;
-  padding: 10px 16px;
-}
-
-.lifecycle .actions:empty {
-  display: none;
-}
-
-.adopt {
-  display: grid;
-  justify-items: start;
-  gap: 10px;
-  padding: 12px 16px;
-}
-
-.adopt:empty {
-  display: none;
-}
-
-.adopt .facts {
-  width: 100%;
-  padding: 0;
-}
-
-.adopt .facts dd {
-  overflow-wrap: anywhere;
-}
-
-.adopt [role="alert"] {
-  padding: 0;
-}
-
-.t3-access {
-  display: grid;
-  gap: 10px;
-  padding: 12px 16px;
-}
-
-.t3-access > div {
+.machine-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
+  padding: 12px 16px;
 }
 
-.undelivered p {
+.last-thread {
+  margin-left: auto;
+}
+
+.launchers {
+  flex-basis: 100%;
+}
+
+.launchers > .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.launchers > .actions button {
+  padding: 3px 9px;
+  font-size: 12px;
+}
+
+.launchers > [role="alert"] {
+  padding: 8px 0 0;
+}
+
+.attention {
+  display: grid;
+  gap: 10px;
+  padding: 0 16px 12px;
+}
+
+.attention:empty,
+.live:empty {
+  display: none;
+}
+
+.attention > .notice,
+.attention > .problem,
+.panel > .problem {
+  padding: 0;
+}
+
+.undelivered > p:first-child {
+  flex: none;
   width: 100%;
   max-height: 7em;
   overflow-y: auto;
@@ -518,16 +558,100 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
 
 .undelivered span {
   flex: 1;
+  min-width: 0;
   overflow-wrap: anywhere;
   font-size: 12px;
 }
 
-.t3-access .actions {
-  justify-content: start;
+.live {
+  padding: 0 16px 12px;
 }
 
-.t3-access [role="alert"] {
-  padding: 0;
+.live > [role="alert"] {
+  padding: 6px 0 0;
+}
+
+.rows {
+  padding: 4px 0;
+  border-top: 1px solid var(--line);
+}
+
+.row > summary,
+.rates > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 16px 0 12px;
+  list-style: none;
+}
+
+.row > summary::-webkit-details-marker,
+.rates > summary::-webkit-details-marker {
+  display: none;
+}
+
+.row > summary::before,
+.rates > summary::before {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin: 0 3px 0 2px;
+  border: solid var(--muted);
+  border-width: 1.5px 1.5px 0 0;
+  rotate: 45deg;
+}
+
+.row[open] > summary::before,
+.rates[open] > summary::before {
+  rotate: 135deg;
+}
+
+.row[open] > summary {
+  font-weight: 600;
+}
+
+.row > summary:hover {
+  background: var(--hover);
+}
+
+.row > summary:focus-visible,
+.machine:focus-visible {
+  outline-offset: -2px;
+}
+
+.row-title {
+  flex: none;
+}
+
+.row-value {
+  flex: 1;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-value.destructive {
+  color: var(--danger);
+}
+
+/* In line with the row's title. */
+.row > :is(.panel, .port-links) {
+  padding: 4px 16px 14px 30px;
+}
+
+.row .facts {
+  font-size: 12px;
+}
+
+.machine-buttons {
+  display: flex;
 }
 
 .new-machine {
@@ -585,7 +709,8 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
   overscroll-behavior: contain;
 }
 
-.confirm > * + * {
+.confirm > * + *,
+.confirm > form > * + * {
   margin-top: 12px;
 }
 
@@ -620,20 +745,9 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
 
 .port-links {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   padding: 12px 16px;
-}
-
-.port-links-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.port-links-refresh {
-  padding: 2px 8px;
-  font-size: 11px;
 }
 
 .port-links-add,
@@ -660,6 +774,7 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
 
 .port-links-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 0;
   list-style: none;
@@ -667,6 +782,7 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
 
 .port-link-item {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   padding: 8px 10px;
   border: 1px solid var(--line);
@@ -731,6 +847,11 @@ section:not(:empty):not(:has(> .adopt:empty)) ~ section:not(:empty):not(:has(> .
 
 .port-links [role="alert"] {
   padding: 0;
+}
+
+.port-links-add button {
+  flex: none;
+  padding-inline: 8px;
 }
 
 dialog:modal {
@@ -828,14 +949,35 @@ dialog::backdrop {
   color: var(--muted);
 }
 
+/* WebKit ignores accent-color on a meter. */
 .quota-meter {
+  appearance: none;
   width: 44px;
   height: 5px;
-  accent-color: var(--accent);
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
 }
 
-.quota-meter.full {
-  accent-color: var(--danger);
+.quota-meter::-webkit-meter-inner-element {
+  display: block;
+  height: 100%;
+}
+
+.quota-meter::-webkit-meter-bar {
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+
+.quota-meter::-webkit-meter-optimum-value {
+  height: 100%;
+  background: var(--accent);
+}
+
+.quota-meter.full::-webkit-meter-optimum-value {
+  background: var(--danger);
 }
 
 .panel {
@@ -861,14 +1003,14 @@ dialog::backdrop {
 
 .spark-grid {
   display: grid;
-  gap: 6px;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
 }
 
-.spark-row {
+.spark {
   display: grid;
-  grid-template-columns: 34px 1fr 34px;
-  align-items: center;
-  gap: 8px;
+  grid-template-columns: 1fr auto;
+  gap: 3px;
 }
 
 .spark-label {
@@ -877,8 +1019,9 @@ dialog::backdrop {
 }
 
 .sparkline {
+  grid-column: 1 / -1;
   width: 100%;
-  height: 22px;
+  height: 20px;
   border-radius: 4px;
   background: var(--hover);
 }
@@ -953,12 +1096,13 @@ dialog::backdrop {
   font-size: 12px;
 }
 
-.rates-group {
-  display: grid;
-  gap: 2px;
-  padding: 6px 0;
-  border-top: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
+.rates {
+  font-size: 12px;
+}
+
+.rates > summary {
+  min-height: 30px;
+  padding: 0;
 }
 
 .sync-mode {
@@ -1013,10 +1157,6 @@ dialog::backdrop {
   color: var(--muted);
 }
 
-.sync-excludes summary {
-  cursor: pointer;
-}
-
 .sync-excludes code {
   display: block;
   margin-top: 4px;
@@ -1026,26 +1166,11 @@ dialog::backdrop {
   overflow-wrap: anywhere;
 }
 
-.sync-panel [role="alert"] {
-  padding: 0;
-}
-
 .sync-status {
   color: var(--running);
   font-size: 12px;
   overflow-wrap: anywhere;
   user-select: text;
-}
-
-.launchers .actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 10px 16px;
-}
-
-.launchers .actions button {
-  padding: 4px 10px;
 }
 
 .setting-row select[aria-label="Preferred terminal"] {
@@ -1067,10 +1192,6 @@ dialog::backdrop {
   align-items: center;
   gap: 6px;
   font-variant-numeric: tabular-nums;
-}
-
-.panel [role="alert"] {
-  padding: 0;
 }
 
 .setting-row input[type="text"] {
@@ -1106,6 +1227,11 @@ dialog::backdrop {
 .pool-banner {
   display: grid;
   gap: 6px;
+  padding: 8px 16px;
+}
+
+.pool-banner [role="alert"] {
+  padding: 0;
 }
 
 .pool-banner-actions {

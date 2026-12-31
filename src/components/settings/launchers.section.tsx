@@ -86,6 +86,6 @@ function LaunchersSection() {
   );
 }
 
-const launchers: SettingsSection = { order: 5, Component: LaunchersSection };
+const launchers: SettingsSection = { order: 10, Component: LaunchersSection };
 
 export default launchers;

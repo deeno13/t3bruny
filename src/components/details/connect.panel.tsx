@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
 import { useBridge } from "../../api/bridge";
 import type { AgentProvider, ConnectStatus, LoginKind, LoginStep, Machine } from "../../types";
 import type { DetailsPanel } from "../slots";
@@ -25,9 +25,9 @@ function isCancelled(reason: unknown): boolean {
   return String(reason).toLowerCase().includes("cancelled");
 }
 
-function ConnectPanel({ machine }: { machine: Machine }) {
+/** Asked for once, as the sign-ins, the row and its panel all show some of it. */
+function useConnectState(machine: Machine) {
   const bridge = useBridge();
-  const headingId = useId();
   const [status, setStatus] = useState<ConnectStatus | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -54,11 +54,8 @@ function ConnectPanel({ machine }: { machine: Machine }) {
     };
   }, [bridge, machine.id, machine.localPort, machine.powerState]);
 
-  if (machine.localPort === null) return null;
-
   const login = status?.login ?? null;
   const busy = pending || login !== null;
-  const signInAgents = (status?.agents ?? []).filter((agent) => agent.needsSignIn);
 
   const run = async (action: () => Promise<ConnectStatus>) => {
     setError(null);
@@ -90,20 +87,29 @@ function ConnectPanel({ machine }: { machine: Machine }) {
     void bridge.cancelSignIn(machine.id).catch((reason) => setError(String(reason)));
   };
 
-  return (
-    <div className="panel connect-panel">
-      <div className="panel-header">
-        <h2 id={headingId}>T3 Connect</h2>
-        <input
-          type="checkbox"
-          role="switch"
-          aria-labelledby={headingId}
-          checked={status?.connectEnabled ?? false}
-          disabled={!status || busy}
-          onChange={(event) => toggle(event.target.checked)}
-        />
-      </div>
+  const signIn = (provider: AgentProvider) => void run(() => bridge.startAgentSignIn(machine.id, provider));
 
+  return { status, login, busy, error, toggle, openApprovalPage, cancel, signIn };
+}
+
+const ConnectContext = createContext<ReturnType<typeof useConnectState> | null>(null);
+
+function ConnectProvider({ machine, children }: { machine: Machine; children: ReactNode }) {
+  return <ConnectContext value={useConnectState(machine)}>{children}</ConnectContext>;
+}
+
+function useConnect() {
+  const connect = useContext(ConnectContext);
+  if (!connect) throw new Error("useConnect needs a ConnectProvider");
+  return connect;
+}
+
+/** Sign-ins that wait for the user, and why T3 Connect does not work. */
+function SignIns() {
+  const { status, login, busy, error, openApprovalPage, cancel, signIn } = useConnect();
+  const signInAgents = (status?.agents ?? []).filter((agent) => agent.needsSignIn);
+  return (
+    <>
       {status?.problem && !busy && <p role="alert">{status.problem}</p>}
 
       {login && (
@@ -139,7 +145,7 @@ function ConnectPanel({ machine }: { machine: Machine }) {
               key={agent.provider}
               type="button"
               disabled={busy}
-              onClick={() => void run(() => bridge.startAgentSignIn(machine.id, agent.provider))}
+              onClick={() => signIn(agent.provider)}
             >
               Sign in to {PROVIDER_LABEL[agent.provider]}
             </button>
@@ -147,16 +153,41 @@ function ConnectPanel({ machine }: { machine: Machine }) {
         </div>
       )}
 
-      <p className="connect-note">
-        Paused Machines do not auto-wake for scheduled automations in v1. Use T3 Connect or Stay
-        Awake.
-      </p>
-
       {error && <p role="alert">{error}</p>}
+    </>
+  );
+}
+
+function ConnectPanel() {
+  const { status, busy, toggle } = useConnect();
+  return (
+    <div className="panel">
+      <label className="setting-row">
+        T3 Connect
+        <input
+          type="checkbox"
+          role="switch"
+          checked={status?.connectEnabled ?? false}
+          disabled={!status || busy}
+          onChange={(event) => toggle(event.target.checked)}
+        />
+      </label>
+      <p className="connect-note">Scheduled automations run only while the Machine is running.</p>
     </div>
   );
 }
 
-const connectPanel: DetailsPanel = { order: 6, Component: ConnectPanel };
+const connectPanel: DetailsPanel = {
+  order: 70,
+  zone: "row",
+  title: "T3 Connect",
+  useRow: ({ localPort }) => {
+    const { status } = useConnect();
+    return { hidden: localPort === null, value: status ? (status.connectEnabled ? "On" : "Off") : undefined };
+  },
+  Component: ConnectPanel,
+  Attention: SignIns,
+  Provider: ConnectProvider,
+};
 
 export default connectPanel;

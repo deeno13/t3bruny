@@ -2,7 +2,7 @@ import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { createMockBridge, mockMachine } from "../api/mock";
-import { renderApp } from "../test/render";
+import { openMachine, renderApp, toggleRow } from "../test/render";
 import type { Machine, Provisioning } from "../types";
 
 const button = (name: string | RegExp) => screen.getByRole<HTMLButtonElement>("button", { name });
@@ -19,7 +19,7 @@ async function openDetails(machine: Partial<Machine>, provisioning?: Provisionin
     ...(provisioning && { provisioning }),
   });
   await renderApp(bridge);
-  await userEvent.click(await screen.findByRole("button", { name: /calm-otter/ }));
+  await openMachine("calm-otter");
   return bridge;
 }
 
@@ -74,6 +74,7 @@ describe("Enable T3 Code", () => {
     expect(enable).toHaveBeenCalledWith("vm-calm-otter", false);
     expect(wake).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Enable T3 Code" })).toBeNull();
+    await toggleRow("Machine");
     expect(screen.getByText("T3 server").nextSibling?.textContent).toBe("0.1.17");
   });
 
@@ -84,6 +85,25 @@ describe("Enable T3 Code", () => {
     await userEvent.click(button("Wake and Enable T3 Code"));
     expect(wake).toHaveBeenCalledWith("vm-calm-otter");
     expect(enable).toHaveBeenCalledWith("vm-calm-otter", false);
+  });
+
+  it("lets go of why a Paused one could not be woken", async () => {
+    const bridge = await openDetails({ powerState: "paused" });
+    bridge.wakeMachine = () => Promise.reject("no capacity");
+    await userEvent.click(button("Wake and Enable T3 Code"));
+    expect((await screen.findByRole("alert")).textContent).toBe("no capacity");
+    await userEvent.click(button("Dismiss"));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows why the wake failed over what stopped an earlier setup", async () => {
+    const failed = { vmId: "vm-calm-otter", step: "installing", error: "no space left on device" } as const;
+    const bridge = await openDetails({ powerState: "paused" }, { desktopVersion: "0.1.17", machines: [failed] });
+    bridge.wakeMachine = () => Promise.reject("no capacity");
+    await userEvent.click(button("Wake and Enable T3 Code"));
+    expect((await screen.findByRole("alert")).textContent).toBe("no capacity");
+    await userEvent.click(button("Dismiss"));
+    expect(screen.getByRole("alert").textContent).toBe("no space left on device");
   });
 
   it("follows the setup and lets a failed one be tried again", async () => {
@@ -100,13 +120,14 @@ describe("Enable T3 Code", () => {
     expect(screen.queryByRole("button", { name: "Enable T3 Code" })).toBeNull();
     send("T3 Code could not be installed");
     expect(screen.getByRole("alert").textContent).toBe("T3 Code could not be installed");
-    expect(button("Enable T3 Code").disabled).toBe(false);
+    expect(button("Enable T3 Code").getAttribute("aria-disabled")).toBe("false");
   });
 
   it("switches the server's version only once confirmed", async () => {
     const versions = { powerState: "running", localPort: 42700, t3ServerVersion: "0.1.18" } as const;
     const bridge = await openDetails(versions, { desktopVersion: "0.1.17", machines: [] });
     const enable = vi.spyOn(bridge, "enableT3Code");
+    await toggleRow("Machine");
     await userEvent.click(button("Match T3 Code Desktop…"));
     expect(enable).not.toHaveBeenCalled();
     await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Switch" }));

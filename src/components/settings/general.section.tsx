@@ -8,11 +8,13 @@ function General() {
   const [error, setError] = useState<string | null>(null);
   if (!settings) return null;
   return (
-    <>
-      <label className="setting">
+    <div className="panel">
+      <h2>General</h2>
+      <label className="setting-row">
         Launch at login
         <input
           type="checkbox"
+          role="switch"
           checked={settings.launchAtLogin}
           onChange={(event) => {
             setError(null);
@@ -23,7 +25,7 @@ function General() {
         />
       </label>
       {error && <p role="alert">{error}</p>}
-    </>
+    </div>
   );
 }
 

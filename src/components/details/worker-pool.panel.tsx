@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { useBridge } from "../../api/bridge";
+import { createContext, type ReactNode, useContext, useState } from "react";
+import { useBridge, useTopic } from "../../api/bridge";
 import type { Machine, PoolOutcome } from "../../types";
 import { ConfirmDialog } from "../ConfirmDialog";
 import type { DetailsPanel } from "../slots";
@@ -18,16 +18,35 @@ function remaining(secs: number) {
   return minutes > 0 ? `${minutes}m left` : `${secs}s left`;
 }
 
+/** Asked for once, as the row and its panel both need it. */
+const PoolContext = createContext<ReturnType<typeof usePoolStatus> | null>(null);
+
+function PoolProvider({ children }: { children: ReactNode }) {
+  return <PoolContext value={usePoolStatus()}>{children}</PoolContext>;
+}
+
+function usePool() {
+  const pool = useContext(PoolContext);
+  if (!pool) throw new Error("usePool needs a PoolProvider");
+  return pool;
+}
+
 function WorkerPool({ machine }: { machine: Machine }) {
   const bridge = useBridge();
-  const { status, error: statusError, reload } = usePoolStatus();
+  const { status, error: statusError, reload } = usePool();
   const [asking, setAsking] = useState<Asking | null>(null);
   const [label, setLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const isBurst = machine.name.startsWith("burst-");
   const known = status?.workers.find((w) => w.name === machine.name);
-  if (statusError) return <p role="alert">{statusError}</p>;
+  if (statusError) {
+    return (
+      <div className="panel">
+        <p role="alert">{statusError}</p>
+      </div>
+    );
+  }
   if (!status?.enabled || (!known && !isBurst)) return null;
   const name = machine.name;
   const lease = known?.lease ?? null;
@@ -67,7 +86,7 @@ function WorkerPool({ machine }: { machine: Machine }) {
   return (
     <div className="panel">
       <div className="panel-header">
-        <h2>Worker Pool</h2>
+        <h2>Lease</h2>
         <span className="panel-meta">
           {!lease ? "Free" : lease.stale ? "Expired" : remaining(lease.remainingSecs)}
         </span>
@@ -155,6 +174,19 @@ function WorkerPool({ machine }: { machine: Machine }) {
   );
 }
 
-const workerPool: DetailsPanel = { order: 15, Component: WorkerPool };
+const workerPool: DetailsPanel = {
+  order: 110,
+  zone: "row",
+  title: "Worker Pool",
+  useRow: ({ name }) => {
+    const pool = useTopic("settings")?.workerPool;
+    // Another computer's Workers are only known from its Leases.
+    const leased = usePool().status?.workers.some((worker) => worker.name === name);
+    const known = pool?.workers.includes(name) || name.startsWith("burst-") || leased;
+    return { hidden: !pool?.enabled || !known };
+  },
+  Component: WorkerPool,
+  Provider: PoolProvider,
+};
 
 export default workerPool;

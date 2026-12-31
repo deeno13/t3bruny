@@ -50,6 +50,7 @@ function WorkerPool() {
         <h2>Worker Pool</h2>
         <input
           type="checkbox"
+          role="switch"
           aria-label="Worker Pool"
           checked={pool.enabled}
           onChange={(event) => save({ enabled: event.target.checked })}
@@ -74,6 +75,6 @@ function WorkerPool() {
   );
 }
 
-const workerPool: SettingsSection = { order: 20, Component: WorkerPool };
+const workerPool: SettingsSection = { order: 30, Component: WorkerPool };
 
 export default workerPool;

@@ -10,27 +10,32 @@ const leasedBy = (lease: ForeignLease) =>
 
 interface Props {
   machines: Machine[];
+  pausing: boolean;
+  onPausing: (pausing: boolean) => void;
   /** Told what was skipped or failed, and cleared when asking again. */
   onProblems: (problems: string[]) => void;
 }
 
-/** The header's Pause All, shown while there is anything to pause. */
-export function PauseAll({ machines, onProblems }: Props) {
+/** The header's Pause All, shown while there is anything to pause. The app holds how it goes, as the fleet may be left. */
+export function PauseAll({ machines, pausing, onPausing, onProblems }: Props) {
   const bridge = useBridge();
   /** The Leases to warn of; set while the dialog is open. */
   const [asking, setAsking] = useState<ForeignLease[] | null>(null);
   const [include, setInclude] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const busy = pausing || checking;
   const awake = machines.some((m) => m.powerState === "running" || m.powerState === "waking");
 
   const ask = async () => {
     setInclude(false);
     onProblems([]);
+    setChecking(true);
     setAsking(await bridge.foreignLeases().catch(() => []));
+    setChecking(false);
   };
   const pause = async () => {
     setAsking(null);
-    setBusy(true);
+    onPausing(true);
     try {
       const summary: PauseAllSummary = await bridge.pauseAll(include);
       onProblems([
@@ -40,15 +45,15 @@ export function PauseAll({ machines, onProblems }: Props) {
     } catch (error) {
       onProblems([String(error)]);
     } finally {
-      setBusy(false);
+      onPausing(false);
     }
   };
 
   return (
     <>
-      {(awake || busy) && (
-        <button type="button" disabled={busy} onClick={() => void ask()}>
-          {busy ? "Pausing…" : "Pause All"}
+      {(awake || pausing) && (
+        <button type="button" aria-disabled={busy} onClick={() => busy || void ask()}>
+          {pausing ? "Pausing…" : "Pause All"}
         </button>
       )}
       {asking && (

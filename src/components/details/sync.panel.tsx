@@ -2,7 +2,9 @@ import { useId, useState } from "react";
 import { useBridge, useTopic } from "../../api/bridge";
 import type { Machine, PullResult } from "../../types";
 import { ConfirmDialog } from "../ConfirmDialog";
-import type { DetailsPanel } from "../slots";
+import { jobRow, useJob } from "../jobs";
+import { Problem } from "../Problem";
+import type { DetailsPanel, RowState } from "../slots";
 
 const DEFAULT_EXCLUDES = [
   ".git",
@@ -45,23 +47,31 @@ function pulledStatus({ fileCount, localPath, excludedCount, skippedSymlinks }: 
     : `Pulled ${counted(fileCount, "file")} to ${localPath}${detail}.`;
 }
 
+/** The page may have been closed since a push or pull started, so what it came to is not kept here. */
+function useSync({ id }: Machine) {
+  return {
+    pull: useTopic("pulls")?.[id],
+    /** Asking for the pull, or for its files to be replaced. It fails when the pull does. */
+    asked: useJob<void>(id, "pull"),
+    push: useJob(id, "push"),
+  };
+}
+
 function FolderSync({ machine }: { machine: Machine }) {
   const bridge = useBridge();
-  // The page may have been closed since the pull started, so what it came to is not kept here.
-  const pull = useTopic("pulls")?.[machine.id];
+  const { pull, asked, push } = useSync(machine);
   const [chosen, setMode] = useState<Mode | null>(null);
-  const mode = chosen ?? (pull ? "pull" : "push");
+  const mode = chosen ?? (push.running || push.error || !(pull || asked.job) ? "push" : "pull");
   const [pushLocal, setPushLocal] = useState("");
   const [pushRemote, setPushRemote] = useState("");
   const [extraExcludes, setExtraExcludes] = useState("");
   const [pullRemote, setPullRemote] = useState("");
   const [pullLocal, setPullLocal] = useState("");
-  const [working, setBusy] = useState(false);
-  const [failure, setError] = useState<string | null>(null);
-  const [pushed, setStatus] = useState<string | null>(null);
-  const busy = working || pull?.kind === "running" || pull?.kind === "writing";
+  const busy = push.running || asked.running || pull?.kind === "running" || pull?.kind === "writing";
   const shown = mode === "pull" && !busy ? pull : undefined;
-  const error = shown?.kind === "failed" ? redactSecrets(shown.error) : failure;
+  const failure = mode === "pull" ? asked.error : push.error;
+  const error = failure && redactSecrets(failure);
+  const pushed = mode === "push" && push.job?.state === "done" ? push.job.result : null;
   const status = shown?.kind === "pulled" ? pulledStatus(shown) : pushed;
 
   const pushLocalId = useId();
@@ -72,41 +82,21 @@ function FolderSync({ machine }: { machine: Machine }) {
 
   const switchMode = (next: Mode) => {
     setMode(next);
-    setError(null);
-    setStatus(null);
+    push.clear();
+    asked.clear();
   };
 
-  const handlePush = async (event: React.FormEvent) => {
+  const handlePush = (event: React.FormEvent) => {
     event.preventDefault();
     const local = pushLocal.trim();
     if (!local) return;
-    setBusy(true);
-    setError(null);
-    setStatus(null);
-    try {
+    push.start("Pushing…", async () => {
       const remote = pushRemote.trim() || null;
       const result = await bridge.pushFolder(machine.id, local, remote, parseExcludes(extraExcludes));
       const files = counted(result.fileCount, "file");
       const detail = result.excludedCount > 0 ? ` (${result.excludedCount} excluded)` : "";
-      setStatus(`Pushed ${files} to ${result.remotePath}${detail}.`);
-    } catch (reason) {
-      setError(redactSecrets(String(reason)));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const runPull = async (work: () => Promise<void>) => {
-    setBusy(true);
-    setError(null);
-    setStatus(null);
-    try {
-      await work();
-    } catch (reason) {
-      setError(redactSecrets(String(reason)));
-    } finally {
-      setBusy(false);
-    }
+      return `Pushed ${files} to ${result.remotePath}${detail}.`;
+    });
   };
 
   const handlePull = (event: React.FormEvent) => {
@@ -114,13 +104,12 @@ function FolderSync({ machine }: { machine: Machine }) {
     const remote = pullRemote.trim();
     const local = pullLocal.trim();
     if (!remote || !local) return;
-    void runPull(() => bridge.pullFolder(machine.id, remote, local));
+    asked.start("Pulling…", () => bridge.pullFolder(machine.id, remote, local));
   };
 
   return (
     <div className="panel sync-panel">
       <div className="panel-header">
-        <h2>Folder Sync</h2>
         <div className="sync-mode" role="group" aria-label="Sync direction">
           <button
             type="button"
@@ -144,7 +133,7 @@ function FolderSync({ machine }: { machine: Machine }) {
       </div>
 
       {mode === "push" ? (
-        <form className="sync-form" onSubmit={(e) => void handlePush(e)}>
+        <form className="sync-form" onSubmit={handlePush}>
           <label htmlFor={pushLocalId}>
             <span>Local folder</span>
             <input
@@ -231,35 +220,54 @@ function FolderSync({ machine }: { machine: Machine }) {
         </form>
       )}
 
-      {error && <p role="alert">{error}</p>}
+      {error && <Problem onDismiss={() => switchMode(mode)}>{error}</Problem>}
       {status && (
         <p className="sync-status" role="status">
           {status}
         </p>
       )}
-      {pull?.kind === "needsConfirmation" && (
-        <ConfirmDialog
-          key={pull.pullId}
-          title={`Replace ${counted(pull.replacedCount, "local file")}?`}
-          confirm="Replace"
-          destructive
-          onConfirm={() => void runPull(() => bridge.confirmPull(machine.id, pull.pullId))}
-          onCancel={() => void bridge.cancelPull(machine.id)}
-        >
-          <ul>
-            {pull.replaced.map((file) => (
-              <li key={file}>{file}</li>
-            ))}
-            {pull.replacedCount > pull.replaced.length && (
-              <li>and {pull.replacedCount - pull.replaced.length} more</li>
-            )}
-          </ul>
-        </ConfirmDialog>
-      )}
     </div>
   );
 }
 
-const sync: DetailsPanel = { order: 25, Component: FolderSync };
+/** Asked wherever the row is, as the pull waits for the answer. */
+function ReplaceFiles({ machine }: { machine: Machine }) {
+  const bridge = useBridge();
+  const { pull, asked } = useSync(machine);
+  if (pull?.kind !== "needsConfirmation") return null;
+  return (
+    <ConfirmDialog
+      key={pull.pullId}
+      title={`Replace ${counted(pull.replacedCount, "local file")}?`}
+      confirm="Replace"
+      destructive
+      onConfirm={() => asked.start("Pulling…", () => bridge.confirmPull(machine.id, pull.pullId))}
+      onCancel={() => void bridge.cancelPull(machine.id)}
+    >
+      <ul>
+        {pull.replaced.map((file) => (
+          <li key={file}>{file}</li>
+        ))}
+        {pull.replacedCount > pull.replaced.length && <li>and {pull.replacedCount - pull.replaced.length} more</li>}
+      </ul>
+    </ConfirmDialog>
+  );
+}
+
+function useSyncRow(machine: Machine): RowState {
+  const { pull, asked, push } = useSync(machine);
+  if (push.running || push.error) return jobRow(push.job);
+  if (pull?.kind === "running" || pull?.kind === "writing") return { value: "Pulling…" };
+  return jobRow(asked.job);
+}
+
+const sync: DetailsPanel = {
+  order: 95,
+  zone: "row",
+  title: "Folder Sync",
+  useRow: useSyncRow,
+  Component: FolderSync,
+  Attention: ReplaceFiles,
+};
 
 export default sync;

@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { createMockBridge, DEFAULT_SETTINGS, mockMachine } from "./api/mock";
-import { renderApp } from "./test/render";
+import { openMachine, renderApp, toggleRow } from "./test/render";
 import type { PoolStatus } from "./types";
 
 const button = (name: string | RegExp) => screen.getByRole<HTMLButtonElement>("button", { name });
@@ -29,8 +29,9 @@ function pool(status: Partial<PoolStatus> = {}, lease: typeof LEASE | null = nul
 
 async function openWorker(bridge: ReturnType<typeof createMockBridge>) {
   await renderApp(bridge);
-  await userEvent.click(await screen.findByRole("button", { name: /worker-01/ }));
-  await screen.findByRole("heading", { name: "Worker Pool" });
+  await openMachine("worker-01");
+  await toggleRow("Worker Pool");
+  await screen.findByRole("heading", { name: "Lease" });
 }
 
 describe("Worker Pool panel", () => {
@@ -42,6 +43,18 @@ describe("Worker Pool panel", () => {
     await userEvent.type(screen.getByLabelText("Lease label"), "tests");
     await userEvent.click(button("Acquire"));
     expect(acquire).toHaveBeenCalledWith("worker-01", "tests", false);
+  });
+
+  it("asks for the pool once for a Machine, however much of it is shown", async () => {
+    const bridge = pool();
+    await renderApp(bridge);
+    // The fleet has asked for itself by now.
+    await screen.findByRole("button", { name: "Burst Fork" });
+    const status = vi.spyOn(bridge, "poolStatus");
+    await openMachine("worker-01");
+    await toggleRow("Worker Pool");
+    await screen.findByRole("heading", { name: "Lease" });
+    expect(status).toHaveBeenCalledTimes(1);
   });
 
   it("offers no Acquire for a Worker of another computer", async () => {
@@ -61,8 +74,9 @@ describe("Worker Pool panel", () => {
     const acquire = vi.spyOn(bridge, "poolAcquire");
     await renderApp(bridge);
     expect(await screen.findByText(BANNER)).toBeTruthy();
-    await userEvent.click(button(/worker-01/));
-    await screen.findByRole("heading", { name: "Worker Pool" });
+    await openMachine("worker-01");
+    await toggleRow("Worker Pool");
+    await screen.findByRole("heading", { name: "Lease" });
     await userEvent.click(button("Acquire"));
     await userEvent.click(inDialog("Cancel"));
     expect(acquire).not.toHaveBeenCalled();
@@ -135,8 +149,9 @@ describe("Worker Pool panel", () => {
       .mockResolvedValueOnce(confirmDelete)
       .mockResolvedValueOnce(confirmDelete);
     await renderApp(bridge);
-    await userEvent.click(await screen.findByRole("button", { name: /burst-manual/ }));
-    await screen.findByRole("heading", { name: "Worker Pool" });
+    await openMachine("burst-manual");
+    await toggleRow("Worker Pool");
+    await screen.findByRole("heading", { name: "Lease" });
     expect(screen.queryByRole("button", { name: "Acquire" })).toBeNull();
     await userEvent.click(button("Release & Delete"));
     expect(release).toHaveBeenLastCalledWith("burst-manual", false, false, false);
@@ -157,7 +172,7 @@ it("opts in from Settings, suggesting it where bruny-pool is installed", async (
   await renderApp(bridge);
   await userEvent.click(button("Settings"));
   await waitFor(() => expect(screen.getByText(/bruny-pool found on PATH/)).toBeTruthy());
-  await userEvent.click(screen.getByRole("checkbox", { name: "Worker Pool" }));
+  await userEvent.click(screen.getByRole("switch", { name: "Worker Pool" }));
   expect(screen.getByLabelText<HTMLInputElement>("Worker Pool Lock host").value).toBe("");
 
   await userEvent.type(screen.getByLabelText("Worker Pool Lock host"), "hub");
