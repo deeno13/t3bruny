@@ -34,7 +34,7 @@
     "active": true,
     "targets": "all",
     "category": "DeveloperTool",
-    "copyright": "Copyright (c) 2026 Pau Kraft, Copyright (c) 2026 deeno13",
+    "copyright": "Copyright (c) 2026 Pau Kraft, Copyright (c) 2026 Awang Hafizuddin",
     "license": "MIT",
     "macOS": {
       "signingIdentity": "-"
