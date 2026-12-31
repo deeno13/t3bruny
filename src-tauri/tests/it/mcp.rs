@@ -471,7 +471,7 @@ async fn lists_the_fleet_without_waking_anything() {
         assert_eq!(fleet["machines"][1]["powerState"], "running");
     }
     // Asked once: the second answer was still fresh.
-    assert_eq!(desktop.bruny.requests(), ["GET /v1/vms"]);
+    assert_eq!(desktop.bruny.requests(), ["GET /v1/vms", "GET /v1/me"]);
 }
 
 #[tokio::test]

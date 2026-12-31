@@ -5,6 +5,7 @@ use super::Step;
 use crate::app::App;
 use crate::bruny::{BrunyCli, PowerState};
 use crate::catalog::{Catalog, StarterPackage};
+use crate::lifecycle::explain;
 use crate::process;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::TimeDelta;
@@ -42,7 +43,7 @@ impl App {
             Ok(catalog) => Ok(catalog),
             Err(e) => {
                 self.reject_key(&client, &e).await;
-                Err(e.into())
+                Err(explain(e))
             }
         }
     }

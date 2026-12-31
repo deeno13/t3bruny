@@ -3,9 +3,10 @@
 
 use crate::bruny::{BrunyEvent, PowerState, Vm};
 use crate::store::{BillingSettings, Currency};
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 pub const BILLING_URL: &str = "https://app.bruny.dev/billing";
@@ -23,6 +24,8 @@ pub struct CostEstimate {
     pub usd_to_myr: f64,
     pub running_hours_today: f64,
     pub running_hours_month: f64,
+    /// Set when the events loaded start after the month did: `month` covers only from here.
+    pub since: Option<DateTime<Utc>>,
     pub billing_url: String,
 }
 
@@ -48,40 +51,37 @@ pub fn billing_summary(
     vms: &[Vm],
     billing: &BillingSettings,
     now: DateTime<Utc>,
+    tz: &impl TimeZone,
 ) -> BillingSummary {
     BillingSummary {
-        estimate: estimate_cost(events, vms, billing, now),
+        estimate: estimate_cost(events, vms, billing, now, tz),
         quota: compute_quota(vms, billing),
     }
 }
 
-/// Reconstructs approximate today and month-to-date compute cost (UTC windows) from transition
-/// events and currently running VM states.
+/// Reconstructs approximate today and month-to-date compute cost (windows of `tz`) from
+/// transition events and currently running VM states.
 pub fn estimate_cost(
     events: &[Arc<BrunyEvent>],
     vms: &[Vm],
     billing: &BillingSettings,
     now: DateTime<Utc>,
+    tz: &impl TimeZone,
 ) -> CostEstimate {
-    let today_start = now
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight is valid")
-        .and_utc();
-    let month_start = NaiveDate::from_ymd_opt(now.year(), now.month(), 1)
-        .expect("first of month is valid")
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight is valid")
-        .and_utc();
+    let today = now.with_timezone(tz).date_naive();
+    let today_start = start_of_day(today, tz);
+    let month_start = start_of_day(today.with_day(1).expect("first of month is valid"), tz);
 
     let mut plan_by_vm: HashMap<String, String> = vms
         .iter()
         .map(|vm| (vm.id.clone(), vm.plan.clone()))
         .collect();
 
-    // Sort transition events chronologically (oldest first).
+    // Sort transition events chronologically (oldest first). They come newest first, so reversed,
+    // those of one instant stay in the order they happened.
     let mut ordered: Vec<&BrunyEvent> = events
         .iter()
+        .rev()
         .map(Arc::as_ref)
         .filter(|e| e.target_type == "vm" && e.target_id.is_some())
         .collect();
@@ -91,6 +91,9 @@ pub fn estimate_cost(
     let mut running_since: HashMap<String, DateTime<Utc>> = HashMap::new();
     let mut saw_event: HashMap<String, bool> = HashMap::new();
     let mut intervals: Vec<(String, DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    // Per VM, the request that last opened or ended its run, until Bruny says how it went, and
+    // whether the VM had a transition before it.
+    let mut unconfirmed: HashMap<&str, (Transition, bool)> = HashMap::new();
 
     for event in ordered {
         let Some(vm_id) = event.target_id.as_deref() else {
@@ -107,15 +110,51 @@ pub fn estimate_cost(
                 .or_insert_with(|| plan.to_owned());
         }
 
+        // A request that failed changed nothing: take back what it did.
+        if let Some(failed) = event
+            .action
+            .strip_suffix(".failed")
+            .and_then(classify_transition)
+        {
+            match unconfirmed.remove(vm_id) {
+                Some((Transition::Start, seen_before)) if failed == Transition::Start => {
+                    running_since.remove(vm_id);
+                    if !seen_before {
+                        saw_event.remove(vm_id);
+                    }
+                }
+                Some((Transition::Stop, seen_before)) if failed == Transition::Stop => {
+                    if let Some(at) = intervals.iter().rposition(|(id, ..)| id == vm_id) {
+                        let (id, start, _) = intervals.remove(at);
+                        // With no transition before it, the start was only assumed for the stop.
+                        if seen_before {
+                            running_since.insert(id, start);
+                        } else {
+                            saw_event.remove(vm_id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
         let Some(transition) = classify_transition(&event.action) else {
             continue;
         };
+        let succeeded = event.action.ends_with(".succeeded");
+        if succeeded {
+            unconfirmed.remove(vm_id);
+        }
         let seen_before = saw_event.insert(vm_id.to_owned(), true).is_some();
         match transition {
             Transition::Start => {
-                running_since
-                    .entry(vm_id.to_owned())
-                    .or_insert(event.created_at);
+                if let Entry::Vacant(run) = running_since.entry(vm_id.to_owned()) {
+                    run.insert(event.created_at);
+                    if !succeeded {
+                        unconfirmed.insert(vm_id, (transition, seen_before));
+                    }
+                }
             }
             Transition::Stop => {
                 let start = match running_since.remove(vm_id) {
@@ -128,6 +167,9 @@ pub fn estimate_cost(
                     None => oldest,
                 };
                 intervals.push((vm_id.to_owned(), start, event.created_at));
+                if !succeeded {
+                    unconfirmed.insert(vm_id, (transition, seen_before));
+                }
             }
         }
     }
@@ -136,13 +178,13 @@ pub fn estimate_cost(
     for vm in vms {
         let is_running = matches!(vm.power_state(), PowerState::Running | PowerState::Pausing);
         if let Some(start) = running_since.remove(&vm.id) {
-            if is_running {
-                intervals.push((vm.id.clone(), start, now));
-            }
+            // One that no longer runs was Paused just now: the stop's event is still to come.
+            intervals.push((vm.id.clone(), start, now));
         } else if is_running && !saw_event.contains_key(&vm.id) {
-            // Running VM with no transition events in the window: approximate from creation
-            // time clamped to the current month.
-            intervals.push((vm.id.clone(), vm.created_at.max(month_start), now));
+            // Running VM with no transition events in the window: all they show is that it ran
+            // since the oldest of them, or since it was made this month.
+            let start = vm.created_at.max(month_start).max(oldest);
+            intervals.push((vm.id.clone(), start, now));
         }
     }
 
@@ -180,6 +222,7 @@ pub fn estimate_cost(
         usd_to_myr: fx,
         running_hours_today,
         running_hours_month,
+        since: (oldest > month_start).then_some(oldest),
         billing_url: BILLING_URL.to_owned(),
     }
 }
@@ -255,6 +298,14 @@ pub(crate) fn classify_transition(action: &str) -> Option<Transition> {
         | "vm.destroy.succeeded" => Some(Transition::Stop),
         _ => None,
     }
+}
+
+/// When `date` starts in `tz`, or at its UTC midnight if the zone skips that hour.
+fn start_of_day(date: NaiveDate, tz: &impl TimeZone) -> DateTime<Utc> {
+    let midnight = date.and_time(NaiveTime::MIN);
+    tz.from_local_datetime(&midnight)
+        .earliest()
+        .map_or_else(|| midnight.and_utc(), |at| at.to_utc())
 }
 
 fn hourly_rate(plan: Option<&str>, billing: &BillingSettings) -> f64 {
@@ -365,7 +416,7 @@ mod tests {
             ev("e10", "vm-2", "vm.start.failed", "2026-12-23T10:00:00Z"),
         ];
 
-        let est = estimate_cost(&events, &vms, &billing, now);
+        let est = estimate_cost(&events, &vms, &billing, now, &Utc);
         assert_close(est.running_hours_today, 4.0);
         assert_close(est.running_hours_month, 6.0);
         assert_close(est.today_usd, 2.0 * 0.072 + 2.0 * 0.033);
@@ -387,7 +438,7 @@ mod tests {
             "2026-12-01T00:00:00Z",
         )];
         let hours = |events: &[Arc<BrunyEvent>]| {
-            let estimate = estimate_cost(events, &vms, &billing, now);
+            let estimate = estimate_cost(events, &vms, &billing, now, &Utc);
             estimate.running_hours_month
         };
 
@@ -436,10 +487,138 @@ mod tests {
             "running",
             "2026-12-23T08:00:00Z",
         )];
-        let est = estimate_cost(&[], &vms, &billing, now);
+        let est = estimate_cost(&[], &vms, &billing, now, &Utc);
         assert_close(est.running_hours_today, 2.0);
         assert_close(est.today_usd, 2.0 * 0.168);
         assert_close(est.month_usd, 2.0 * 0.168);
+    }
+
+    #[test]
+    fn a_run_whose_start_is_not_loaded_counts_from_the_oldest_event() {
+        let billing = BillingSettings::default();
+        let now = dt("2026-12-26T10:00:00Z");
+        let vms = vec![make_vm(
+            "vm-1",
+            "medium-8g",
+            "running",
+            "2026-12-01T00:00:00Z",
+        )];
+        let events = vec![ev("e1", "vm-1", "vm.exec", "2026-12-26T08:00:00Z")];
+        let est = estimate_cost(&events, &vms, &billing, now, &Utc);
+        assert_close(est.running_hours_month, 2.0);
+        assert_eq!(est.since, Some(dt("2026-12-26T08:00:00Z")));
+        // Events from before the month cover all of it.
+        let events = vec![ev("e1", "vm-1", "vm.exec", "2026-11-30T08:00:00Z")];
+        let est = estimate_cost(&events, &vms, &billing, now, &Utc);
+        assert_eq!(est.since, None);
+    }
+
+    #[test]
+    fn today_and_the_month_start_at_local_midnight() {
+        let billing = BillingSettings::default();
+        let malaysia = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        // 07:30 on Jan 1 in Malaysia.
+        let now = dt("2026-12-31T23:30:00Z");
+        let vms = vec![make_vm(
+            "vm-1",
+            "medium-8g",
+            "stopped",
+            "2026-12-01T00:00:00Z",
+        )];
+        // 21:00 to 01:00 there, over the turn of the year.
+        let events = vec![
+            ev("e1", "vm-1", "vm.start.succeeded", "2026-12-31T13:00:00Z"),
+            ev("e2", "vm-1", "vm.stop.succeeded", "2026-12-31T17:00:00Z"),
+        ];
+        let est = estimate_cost(&events, &vms, &billing, now, &malaysia);
+        assert_close(est.running_hours_today, 1.0);
+        assert_close(est.running_hours_month, 1.0);
+    }
+
+    #[test]
+    fn a_run_goes_on_until_its_stop_is_heard_of() {
+        let billing = BillingSettings::default();
+        let now = dt("2026-12-24T12:00:00Z");
+        let vms = vec![make_vm(
+            "vm-1",
+            "medium-8g",
+            "stopped",
+            "2026-12-01T00:00:00Z",
+        )];
+        let events = vec![ev(
+            "e1",
+            "vm-1",
+            "vm.start.succeeded",
+            "2026-12-24T02:00:00Z",
+        )];
+        let est = estimate_cost(&events, &vms, &billing, now, &Utc);
+        assert_close(est.running_hours_today, 10.0);
+    }
+
+    #[test]
+    fn a_failed_start_or_stop_changes_nothing() {
+        let billing = BillingSettings::default();
+        let now = dt("2026-12-24T12:00:00Z");
+        let hours = |status: &str, events: &[(&str, &str)]| {
+            let vms = [make_vm("vm-1", "medium-8g", status, "2026-12-01T00:00:00Z")];
+            let events: Vec<_> = events
+                .iter()
+                .map(|(action, at)| ev(at, "vm-1", action, &format!("2026-12-24T{at}:00Z")))
+                .collect();
+            estimate_cost(&events, &vms, &billing, now, &Utc).running_hours_today
+        };
+
+        // No room at 08:00, room at 11:00.
+        let events = [
+            ("vm.start", "08:00"),
+            ("vm.start.failed", "08:01"),
+            ("vm.start", "11:00"),
+            ("vm.start.succeeded", "11:01"),
+        ];
+        assert_close(hours("running", &events), 1.0);
+        // Still Paused after it.
+        assert_close(hours("stopped", &events[..2]), 0.0);
+        // Running since before the events: a failed start does not hide that.
+        let events = [
+            ("vm.exec", "06:00"),
+            ("vm.start", "08:00"),
+            ("vm.start.failed", "08:01"),
+        ];
+        assert_close(hours("running", &events), 6.0);
+        // A start asked of a machine that runs already.
+        let events = [
+            ("vm.start.succeeded", "08:00"),
+            ("vm.start", "09:00"),
+            ("vm.start.failed", "09:01"),
+        ];
+        assert_close(hours("running", &events), 4.0);
+        // It did not stop, so it runs on.
+        let events = [
+            ("vm.start.succeeded", "08:00"),
+            ("vm.stop", "09:00"),
+            ("vm.stop.failed", "09:01"),
+        ];
+        assert_close(hours("running", &events), 4.0);
+        // A stop asked of a Paused machine leaves the run that ended before.
+        let events = [
+            ("vm.start.succeeded", "08:00"),
+            ("vm.stop", "09:00"),
+            ("vm.stop.succeeded", "09:01"),
+            ("vm.stop", "10:00"),
+            ("vm.stop.failed", "10:01"),
+        ];
+        assert_close(hours("stopped", &events), 1.0);
+        // Only the failed request itself says it ran.
+        let events = [
+            ("vm.exec", "02:00"),
+            ("vm.delete", "07:00"),
+            ("vm.delete.failed", "07:01"),
+        ];
+        assert_close(hours("stopped", &events), 0.0);
+        assert_close(hours("running", &events), 10.0);
+        // Both at one instant, newest first as the hub has them.
+        let events = [("vm.start.failed", "07:00"), ("vm.start", "07:00")];
+        assert_close(hours("stopped", &events), 0.0);
     }
 
     #[test]

@@ -475,7 +475,7 @@ fn backoff(failures: u32, error: &BrunyApiError) -> Duration {
 }
 
 /// Bruny's own explanation, where it gave one.
-fn explain(error: BrunyApiError) -> anyhow::Error {
+pub(crate) fn explain(error: BrunyApiError) -> anyhow::Error {
     match error.message() {
         Some(message) => anyhow::Error::from(error).context(message),
         None => error.into(),

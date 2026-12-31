@@ -149,6 +149,7 @@ const TOPICS: Topics = {
       usdToMyr: 4.45,
       runningHoursToday: 2,
       runningHoursMonth: 17.5,
+      since: null,
       billingUrl: BILLING_URL,
     },
     quota: {
@@ -261,7 +262,7 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
         },
         quota: {
           ...topics.billing.quota,
-          show: showQuotaGauge,
+          show: showQuotaGauge && effectivePlan === "trial",
           maxVms,
           maxRunningRamGb,
         },

@@ -10,12 +10,15 @@ export function BillingSummaryStrip() {
   const currency = estimate.currency;
   const vmRatio = quota.maxVms > 0 ? Math.min(quota.activeVms / quota.maxVms, 1) : 0;
   const ramRatio = quota.maxRunningRamGb > 0 ? Math.min(quota.runningRamGb / quota.maxRunningRamGb, 1) : 0;
+  const month = estimate.since
+    ? `since ${new Date(estimate.since).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`
+    : "mo";
 
   return (
     <div className="summary-strip" aria-label="Usage and estimated spend">
       <div className="summary-spend">
         <span className="summary-value">
-          Est. {formatMoney(estimate.today, currency)} today · {formatMoney(estimate.month, currency)} mo
+          Est. {formatMoney(estimate.today, currency)} today · {formatMoney(estimate.month, currency)} {month}
         </span>
         <button
           type="button"

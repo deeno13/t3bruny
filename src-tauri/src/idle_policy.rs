@@ -383,7 +383,7 @@ impl App {
         effective(plan_override, detected)
     }
 
-    /// Reads the account's plan, at most daily. Nothing is kept of a failed read.
+    /// Reads the account's plan, at most daily. A passing failure answers the plan read before.
     async fn detect_plan(&self, client: &Arc<BrunyRestClient>) -> Option<PlanTier> {
         let now = self.clock.now();
         if let Some(plan) = self.idle_policy.plan.lock().unwrap().as_ref()
@@ -398,7 +398,12 @@ impl App {
             Err(e) => {
                 tracing::warn!("could not read the account's plan: {e}");
                 self.reject_key(client, &e).await;
-                return None;
+                // A plan once read stays known; `at` stays too, so the next look asks again.
+                let plan = self.idle_policy.plan.lock().unwrap();
+                return plan
+                    .as_ref()
+                    .filter(|p| e.is_transient() && Arc::ptr_eq(&p.client, client))
+                    .and_then(|p| p.tier);
             }
         };
         *self.idle_policy.plan.lock().unwrap() = Some(DetectedPlan {
@@ -407,6 +412,8 @@ impl App {
             at: now,
         });
         self.emit_idle_policy();
+        // Only a Trial shows the quota gauge.
+        self.emit("billing", &self.billing_summary());
         tier
     }
 

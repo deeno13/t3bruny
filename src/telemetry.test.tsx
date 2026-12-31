@@ -19,6 +19,21 @@ describe("summary strip", () => {
     await userEvent.click(within(strip).getByRole("button", { name: "Billing" }));
     expect(openUrl).toHaveBeenCalledWith(BILLING_URL);
   });
+
+  it("says from when the month is counted if not all of it is loaded", async () => {
+    const bridge = createMockBridge();
+    await renderApp(bridge);
+    const strip = await screen.findByLabelText("Usage and estimated spend");
+    const billing = await bridge.get("billing");
+    // Noon, so that the date is the same in any timezone near enough.
+    const since = "2026-12-24T12:00:00Z";
+
+    act(() => bridge.send("billing", { ...billing, estimate: { ...billing.estimate, since } }));
+
+    const date = new Date(since).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    expect(strip.textContent).toContain(`$1.26 since ${date}`);
+    expect(strip.textContent).not.toContain("$1.26 mo");
+  });
 });
 
 describe("machine telemetry & activity panels", () => {

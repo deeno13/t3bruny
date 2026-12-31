@@ -62,7 +62,7 @@ The app is at `src-tauri/target/release/bundle/macos/t3bruny.app`. For developme
 - Delete T3-Managed Machines from `t3bruny`. One deleted in Bruny's dashboard or CLI stays in T3 Code, and messages sent to it there aren't delivered.
 - Registering the MCP server writes to the default `~/.claude.json` and `~/.codex/config.toml`. If you set `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, copy the `t3bruny` entry to your own config.
 - `t3bruny` doesn't wake a Paused Machine for scheduled T3 automations. Keep the Machine running if one has to fire; on Work and Company plans, **Stay Awake** holds off Native Idle Pause for up to 2 hours. Turning on T3 Connect also sets T3's `holdWebhooksWhileOffline`, which covers webhooks and doesn't wake the Machine. If an automation runs while the tunnel is closed, T3 Code shows the new chat only after it reconnects, for example when you send a message.
-- Cost figures are estimates. Bruny's billing page is the authority.
+- Cost figures are estimates. The month covers only the activity `t3bruny` has loaded, and reads **since** a date when that starts after the 1st. Bruny's billing page is the authority.
 
 ## Architecture & Docs
 

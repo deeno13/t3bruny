@@ -144,6 +144,22 @@ async fn the_override_beats_what_bruny_says() {
 }
 
 #[tokio::test]
+async fn a_passing_failure_keeps_the_plan_read_before() {
+    let desktop = Desktop::new(Some("work"), json!(30)).await;
+    let app = &desktop.app;
+    app.load_idle_policy().await;
+    desktop
+        .clock
+        .advance(TimeDelta::hours(25).to_std().unwrap());
+    desktop.bruny.on("/v1/me", 503, json!({}));
+    desktop.stay_awake(120).await;
+    assert_eq!(desktop.bruny.bodies(PATCH), [patched(json!(0))]);
+    // Still asked again.
+    app.load_idle_policy().await;
+    assert_eq!(desktop.bruny.count("GET /v1/me"), 3);
+}
+
+#[tokio::test]
 async fn native_idle_pause_is_patched_on_a_work_plan() {
     let desktop = Desktop::new(Some("company"), json!(30)).await;
     let app = &desktop.app;

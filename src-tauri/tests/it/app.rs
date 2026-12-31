@@ -182,11 +182,12 @@ async fn polls_politely_and_only_ever_reads() {
     until("the poll after 30s", fleet_polls(3)).await;
 
     assert!(bruny.count("GET /v1/events") >= 1);
+    assert_eq!(bruny.count("GET /v1/me"), 1, "the plan is asked for daily");
     assert!(
         bruny
             .requests()
             .iter()
-            .all(|r| r == "GET /v1/vms" || r == "GET /v1/events")
+            .all(|r| r == "GET /v1/vms" || r == "GET /v1/events" || r == "GET /v1/me")
     );
 }
 
@@ -301,4 +302,133 @@ async fn serves_a_managed_machine_until_it_is_deleted() {
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
     app.delete_machine("vm-1", true).await.unwrap();
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+}
+
+#[tokio::test]
+async fn the_quota_gauge_is_for_a_trial_only() {
+    let desktop = Desktop::new().await;
+    let app = &desktop.app;
+    desktop.install_cli();
+    desktop.save_key(KEY);
+    desktop.bruny.on("/v1/me", 200, json!({ "plan": "work" }));
+    // The Machine list alone: nothing opens Settings or a Machine's details.
+    app.refresh_fleet().await;
+    assert!(!app.billing_summary().quota.show);
+    let sent = desktop.sent.lock().unwrap();
+    let (_, billing) = sent.iter().rfind(|(t, _)| *t == "billing").unwrap();
+    assert_eq!(billing["quota"]["show"], false);
+}
+
+#[tokio::test]
+async fn signing_the_cli_in_to_another_account_switches_to_it() {
+    let desktop = Desktop::new().await;
+    let app = &desktop.app;
+    desktop.install_cli();
+    desktop.save_key(KEY);
+    desktop.bruny.on(
+        "/v1/events",
+        200,
+        page(
+            vec![json!({
+                "id": "ev-1",
+                "action": "vm.stop.succeeded",
+                "actor_type": "user",
+                "target_type": "vm",
+                "target_id": "vm-1",
+                "created_at": "1969-12-31T23:00:00Z"
+            })],
+            None,
+        ),
+    );
+    tokio::spawn(app.clone().run());
+    until("the first account", || {
+        !app.fleet().machines.is_empty() && !app.activity(None, 10).is_empty()
+    })
+    .await;
+
+    // A config caught half written changes nothing.
+    std::fs::write(app.paths.bruny_cli_config(), "{").unwrap();
+    app.refresh_fleet().await;
+    assert_eq!(app.setup().await.auth, AuthState::SignedIn);
+    assert_eq!(app.fleet().machines[0].name, "worker-01");
+
+    let other = MockBruny::start().await;
+    other.on(
+        "/v1/vms",
+        200,
+        page(vec![vm("vm-2", "calm-otter", "stopped")], None),
+    );
+    std::fs::write(
+        app.paths.bruny_cli_config(),
+        json!({ "url": other.url, "api_key": KEY }).to_string(),
+    )
+    .unwrap();
+    desktop.sent.lock().unwrap().clear();
+    app.refresh_fleet().await;
+
+    let names: Vec<_> = app.fleet().machines.into_iter().map(|m| m.name).collect();
+    assert_eq!(names, ["calm-otter"]);
+    assert!(app.activity(None, 10).is_empty());
+    assert!(
+        desktop
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, _)| *t == "setup")
+    );
+}
+
+#[tokio::test]
+async fn an_environment_key_does_not_follow_the_cli_config() {
+    let desktop = Desktop::new().await;
+    desktop.install_cli();
+    desktop.save_key(KEY);
+    let env = AuthEnv {
+        api_key: Some(KEY.into()),
+        ..AuthEnv::default()
+    };
+    let app = App::new(
+        AppPaths::under(desktop.root.path()),
+        env,
+        desktop.clock.clone(),
+        Arc::new(NoPoolLeaseGuard),
+        Box::new(|_, _| {}),
+    )
+    .unwrap();
+    app.refresh_fleet().await;
+
+    // Another host stands in for the default one, which a half-written config falls back to.
+    let other = MockBruny::start().await;
+    std::fs::write(
+        app.paths.bruny_cli_config(),
+        json!({ "url": other.url }).to_string(),
+    )
+    .unwrap();
+    app.refresh_fleet().await;
+
+    assert!(other.requests().is_empty());
+    assert_eq!(app.fleet().machines[0].name, "worker-01");
+}
+
+#[tokio::test]
+async fn brunys_own_reason_is_shown_when_it_refuses() {
+    let desktop = Desktop::new().await;
+    let app = &desktop.app;
+    desktop.install_cli();
+    desktop.save_key(KEY);
+    let refusal = json!({ "error": { "message": "Account suspended (abx_123)." } });
+    desktop.bruny.on("/v1/vms", 403, refusal.clone());
+    app.refresh_fleet().await;
+    assert_eq!(
+        app.fleet().error.as_deref(),
+        Some("Account suspended (abx_[redacted]).")
+    );
+
+    // Asked at once, so whichever answers first is the error.
+    for path in ["/v1/regions", "/v1/plans", "/v1/images"] {
+        desktop.bruny.on(path, 403, refusal.clone());
+    }
+    let error = app.catalog().await.unwrap_err();
+    assert!(error.to_string().starts_with("Account suspended"));
 }

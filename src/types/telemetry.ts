@@ -37,6 +37,8 @@ export interface CostEstimate {
   usdToMyr: number;
   runningHoursToday: number;
   runningHoursMonth: number;
+  /** Set when `month` covers only from here, not from the 1st. */
+  since: string | null;
   billingUrl: string;
 }
 

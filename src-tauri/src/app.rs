@@ -2,7 +2,8 @@
 //! the polling that keeps that current.
 
 use crate::bruny::{
-    AuthEnv, AuthSource, BrunyApiError, BrunyCli, BrunyRestClient, PowerState, Vm, auth,
+    AuthEnv, AuthSource, BrunyApiError, BrunyCli, BrunyRestClient, Credentials, PowerState, Vm,
+    auth,
 };
 use crate::catalog::CatalogCache;
 use crate::clock::SharedClock;
@@ -12,7 +13,7 @@ use crate::cost::{self, BillingSummary};
 use crate::events::EventsHub;
 use crate::fleet::{Fleet, FleetView};
 use crate::idle_nudge::IdleNudges;
-use crate::idle_policy::IdlePolicy;
+use crate::idle_policy::{IdlePolicy, PlanTier};
 use crate::launchers::LauncherHost;
 use crate::lifecycle::Lifecycle;
 use crate::paths::AppPaths;
@@ -241,25 +242,49 @@ impl App {
         let found = auth::discover(&self.env, &self.paths, connection.cli.as_ref()).await;
         let current = connection.client.as_ref().map(|c| c.credentials());
         if found.as_ref() != current {
-            connection.client = found
-                .and_then(|c| BrunyRestClient::new(c).ok())
-                .map(Arc::new);
-            connection.auth = if connection.client.is_some() {
-                AuthState::SignedIn
-            } else {
-                AuthState::Missing
-            };
-            // Both belong to the account of the key before.
-            *self.fleet.lock().unwrap() = Fleet::default();
-            self.events.clear();
-            self.telemetry.clear();
-            self.idle_policy.clear();
-            self.forget_idle_nudges();
-            self.forget_pulls(|_, _| true);
+            self.sign_in_with(connection, found);
         }
         if connection.view() != before {
             self.emit("setup", &connection.view());
         }
+    }
+
+    /// Takes up a key `bruny login` has saved since the last one, as the CLI's own commands use it
+    /// at once. No key found leaves things as they are: the config may be half written.
+    async fn follow_cli_key(&self) {
+        let mut connection = self.connection.lock().await;
+        // Reading the config inside WSL would start a process on every poll.
+        if !connection.is_ready() || matches!(connection.cli, Some(BrunyCli::Wsl { .. })) {
+            return;
+        }
+        let current = connection.client.as_ref().map(|c| c.credentials());
+        // The CLI uses `BRUNY_API_KEY` too, whatever its config says.
+        if current.is_some_and(|c| c.source == AuthSource::Environment) {
+            return;
+        }
+        let found = auth::discover(&self.env, &self.paths, connection.cli.as_ref()).await;
+        if found.is_some() && found.as_ref() != current {
+            self.sign_in_with(&mut connection, found);
+            self.emit("setup", &connection.view());
+        }
+    }
+
+    /// Replaces the key in use, and forgets what belonged to its account.
+    fn sign_in_with(&self, connection: &mut Connection, found: Option<Credentials>) {
+        connection.client = found
+            .and_then(|c| BrunyRestClient::new(c).ok())
+            .map(Arc::new);
+        connection.auth = if connection.client.is_some() {
+            AuthState::SignedIn
+        } else {
+            AuthState::Missing
+        };
+        *self.fleet.lock().unwrap() = Fleet::default();
+        self.events.clear();
+        self.telemetry.clear();
+        self.idle_policy.clear();
+        self.forget_idle_nudges();
+        self.forget_pulls(|_, _| true);
     }
 
     pub fn fleet(&self) -> FleetView {
@@ -311,20 +336,28 @@ impl App {
     /// it said so.
     pub async fn refresh_fleet(&self) -> Option<Duration> {
         let _refreshing = self.refreshing.lock().await;
+        self.follow_cli_key().await;
         let client = self.client().await?;
-        let retry_after = match client.list_vms().await {
+        let answer = client.list_vms().await;
+        let listed = answer.is_ok();
+        let retry_after = match answer {
             Ok(vms) => {
                 self.set_fleet(vms);
                 None
             }
             Err(e) => {
                 tracing::warn!("could not refresh the fleet: {e}");
-                self.fleet.lock().unwrap().error = Some(e.to_string());
+                let why = e.message().unwrap_or_else(|| e.to_string());
+                self.fleet.lock().unwrap().error = Some(process::redact(&why));
                 self.reject_key(&client, &e).await;
                 e.retry_after()
             }
         };
         self.emit("fleet", &self.fleet());
+        if listed {
+            // The quota gauge needs the plan, which is asked for at most daily.
+            self.effective_plan(&client).await;
+        }
         self.emit("billing", &self.billing_summary());
         self.emit_idle_policy();
         retry_after
@@ -401,7 +434,11 @@ impl App {
         let events = self.events.recent();
         let vms = self.fleet.lock().unwrap().vms.clone();
         let billing = self.settings().billing;
-        cost::billing_summary(&events, &vms, &billing, self.clock.now())
+        let mut summary =
+            cost::billing_summary(&events, &vms, &billing, self.clock.now(), &chrono::Local);
+        // The gauge is of the Trial's quota; an unknown plan counts as Trial.
+        summary.quota.show &= self.idle_policy_state().effective_plan == PlanTier::Trial;
+        summary
     }
 
     /// After a 401, back to onboarding, unless another key has been picked up meanwhile.
