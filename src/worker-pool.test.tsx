@@ -20,6 +20,7 @@ function pool(status: Partial<PoolStatus> = {}, lease: typeof LEASE | null = nul
     brunyPoolDetected: false,
     source: "local",
     usingFallback: false,
+    fallbackReason: null,
     workers: [{ name: "worker-01", configured: true, lease }],
     ...status,
   });
@@ -48,6 +49,11 @@ describe("Worker Pool panel", () => {
     await openWorker(pool({ workers }));
     expect(button("Force Unlock…")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Acquire" })).toBeNull();
+  });
+
+  it("says why the lock host is unreachable", async () => {
+    await renderApp(pool({ usingFallback: true, fallbackReason: "Host key verification failed." }));
+    expect(await screen.findByText(`${BANNER}: Host key verification failed.`)).toBeTruthy();
   });
 
   it("warns and asks before acquiring on local locks only", async () => {
@@ -116,6 +122,7 @@ describe("Worker Pool panel", () => {
       brunyPoolDetected: false,
       source: "local",
       usingFallback: false,
+      fallbackReason: null,
       workers: [],
     });
     const confirmDelete = {

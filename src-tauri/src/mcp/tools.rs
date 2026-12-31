@@ -84,9 +84,9 @@ pub fn core() -> Vec<Tool> {
             description: "Creates a new machine. The user pays while it runs.",
             input_schema: schema(
                 json!({
-                    "region": text("Region id"),
-                    "plan": text("Size id"),
-                    "image": text("Image id"),
+                    "region": text("Region id, as list_machines shows for an existing machine"),
+                    "plan": text("Size id, as list_machines shows for an existing machine"),
+                    "image": text("Image id, as list_machines shows for an existing machine"),
                     "name": text("Bruny picks one if there is none"),
                     "starter": {
                         "type": "string",
@@ -156,11 +156,15 @@ pub fn core() -> Vec<Tool> {
         Tool {
             name: "pool_acquire",
             description: "Leases a Worker, the first free one unless named, and wakes it. The \
-                          user pays while it runs.",
+                          user pays while it runs. The Lease expires; pool_status shows \
+                          remainingSecs, and another computer may then take the Worker.",
             input_schema: schema(
                 json!({
                     "worker": text("Worker name"),
-                    "label": text("What it is leased for"),
+                    "label": text(
+                        "What it is leased for; use one of your own, so pool_status shows which \
+                         Lease is yours"
+                    ),
                     "burst": {
                         "type": "boolean",
                         "description": "Fork a disposable machine if every Worker is leased",
@@ -407,24 +411,36 @@ async fn pool_acquire(app: Arc<App>, arguments: Value) -> Result<String> {
     let (worker, label) = (wanted.worker.as_deref(), wanted.label.as_deref());
     // Never confirms the local fallback: that is for the user.
     let outcome = app.pool_acquire(worker, label, false, wanted.burst).await?;
-    pool_answer(outcome)
+    pool_answer(&app, outcome).await
 }
 
 async fn pool_release(app: Arc<App>, arguments: Value) -> Result<String> {
     let worker = arguments["worker"]
         .as_str()
         .context("`worker` is required")?;
+    // An id means the Machine too. A Machine that is gone keeps its name for its Lease.
+    let worker = match machine(&app, &arguments, "worker").await {
+        Ok((_, name)) => name,
+        Err(_) => worker.to_owned(),
+    };
     // Never forces, nor confirms the local fallback or a delete.
-    let outcome = app.pool_release(worker, false, false, false).await?;
-    pool_answer(outcome)
+    let outcome = app.pool_release(&worker, false, false, false).await?;
+    pool_answer(&app, outcome).await
 }
 
 /// What needs the user's confirmation fails with a `code` an agent can tell apart.
-fn pool_answer(outcome: PoolOutcome) -> Result<String> {
+async fn pool_answer(app: &App, outcome: PoolOutcome) -> Result<String> {
     let message = match &outcome {
-        PoolOutcome::NeedsConfirmation => "The lock host is unreachable. Falling back to local \
-                                           locks needs the user's confirmation in t3bruny."
-            .to_owned(),
+        PoolOutcome::NeedsConfirmation => {
+            // The outcome does not carry why, so ask the lock host again.
+            let status = app.pool_status().await.ok();
+            let why = status.and_then(|status| status.fallback_reason);
+            let why = why.map(|why| format!(" Reason: {why}")).unwrap_or_default();
+            format!(
+                "The lock host is unreachable. Falling back to local locks needs the user's \
+                 confirmation in t3bruny.{why}"
+            )
+        }
         PoolOutcome::ConfirmBurstDelete { worker, reason } => format!(
             "Releasing {worker} would delete it, which needs the user's confirmation in \
              t3bruny. {reason}"

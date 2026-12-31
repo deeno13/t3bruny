@@ -35,8 +35,13 @@ export function usePoolStatus() {
   return { status, error, reload };
 }
 
-export function LocalLocksOnly() {
-  return <p role="alert">Local locks only (lock host unreachable)</p>;
+export function LocalLocksOnly({ reason }: { reason: string | null }) {
+  return (
+    <p role="alert">
+      Local locks only (lock host unreachable)
+      {reason && `: ${reason}`}
+    </p>
+  );
 }
 
 export function WorkerPoolBanner() {
@@ -73,7 +78,7 @@ export function WorkerPoolBanner() {
 
   return (
     <div className="pool-banner">
-      {status.usingFallback && <LocalLocksOnly />}
+      {status.usingFallback && <LocalLocksOnly reason={status.fallbackReason} />}
       <div className="pool-banner-actions">
         <button
           type="button"

@@ -4,6 +4,8 @@ export interface PoolStatus {
   /** The lock host, or "local"; null while the pool is off. */
   source: string | null;
   usingFallback: boolean;
+  /** Why the lock host could not be reached. */
+  fallbackReason: string | null;
   workers: { name: string; configured: boolean; lease: LeaseView | null }[];
 }
 

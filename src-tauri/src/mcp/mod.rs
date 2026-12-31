@@ -310,10 +310,21 @@ impl Service {
             Ok(Ok(Ok(text))) => (text, false),
             Ok(Ok(Err(why))) => (why, true),
             Ok(Err(e)) => (format!("{name} stopped unexpectedly: {e}"), true),
-            Err(_) => (
-                "Still running in the background; list_machines shows the machine's state.".into(),
-                false,
-            ),
+            Err(_) => {
+                let check = match name {
+                    "create_snapshot" => {
+                        "Have the user check Snapshots in t3bruny before relying on it."
+                    }
+                    name if name.starts_with("pool_") => "pool_status shows the Leases.",
+                    _ => "list_machines shows the machine's state.",
+                };
+                let text = format!(
+                    "Still running in the background: {name} has not finished, so its outcome is \
+                     unknown and it may still fail. Do not assume it worked, and do not call it \
+                     again yet. {check}"
+                );
+                (text, false)
+            }
         };
         Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": failed }))
     }

@@ -534,8 +534,8 @@ async fn pauses_a_machine_by_id_but_not_one_leased_elsewhere() {
 async fn a_slow_tool_answers_early_and_still_finishes() {
     static FINISHED: AtomicBool = AtomicBool::new(false);
     let desktop = Desktop::new().await;
-    let slow = Tool {
-        name: "slow",
+    let slow = |name| Tool {
+        name,
         description: "",
         input_schema: json!({ "type": "object" }),
         run: |_, _| {
@@ -546,12 +546,24 @@ async fn a_slow_tool_answers_early_and_still_finishes() {
             })
         },
     };
-    let server = McpServer::with_tools(desktop.app.clone(), vec![slow], Duration::from_millis(1));
+    desktop.enable_pool("");
+    let checks = [
+        ("slow", "list_machines"),
+        ("pool_acquire", "pool_status"),
+        ("create_snapshot", "check Snapshots in t3bruny"),
+    ];
+    let tools = checks.iter().map(|(name, _)| slow(name)).collect();
+    let server = McpServer::with_tools(desktop.app.clone(), tools, Duration::from_millis(1));
     let address = server.start().await.unwrap();
 
-    let (text, failed) = call(address, "slow", json!({})).await;
-
-    assert!(!failed && text.starts_with("Still running"), "{text}");
+    for (name, check) in checks {
+        let (text, failed) = call(address, name, json!({})).await;
+        assert!(!failed && text.starts_with("Still running"), "{text}");
+        assert!(
+            text.contains("outcome is unknown") && text.contains(check),
+            "{text}"
+        );
+    }
     crate::support::until("the tool to finish", || FINISHED.load(Ordering::SeqCst)).await;
 }
 
@@ -1124,11 +1136,16 @@ async fn leaves_the_local_lock_fallback_to_the_user() {
     let desktop = Desktop::new().await;
     desktop.machines(&[("vm-1", "worker-02", "running")]);
     desktop.enable_pool("lock-host");
+    fake_executable(
+        &desktop.root.path().join("path/ssh"),
+        "echo 'Warning: something' >&2; echo 'Host key verification failed.' >&2; exit 255",
+    );
     let (_server, address) = desktop.serve().await;
 
     let status = answer(address, "pool_status", json!({})).await;
     assert_eq!(status["source"], "local");
     assert_eq!(status["usingFallback"], true);
+    assert_eq!(status["fallbackReason"], "Host key verification failed.");
     assert_eq!(
         status["workers"][0],
         json!({ "name": "worker-02", "configured": true, "lease": null })
@@ -1136,6 +1153,7 @@ async fn leaves_the_local_lock_fallback_to_the_user() {
 
     let why = needs_the_user(address, "pool_acquire", json!({ "burst": true })).await;
     assert!(why.contains("unreachable"), "{why}");
+    assert!(why.contains("Host key verification failed."), "{why}");
     assert!(!desktop.leased("worker-02").await);
 
     desktop.lease("worker-02", "someone").await;
@@ -1162,6 +1180,38 @@ async fn acquires_and_releases_a_worker() {
     let done = answer(address, "pool_release", worker).await;
     assert_eq!(done, json!({ "kind": "released", "worker": "worker-02" }));
     assert!(!desktop.leased("worker-02").await);
+}
+
+#[tokio::test]
+async fn releases_by_id_but_never_a_machine_that_does_not_exist() {
+    let desktop = Desktop::new().await;
+    desktop.machines(&[("vm-1", "worker-02", "running")]);
+    desktop.actionable("vm-1", "worker-02", "running", "stopped");
+    desktop.enable_pool("");
+    let (_server, address) = desktop.serve().await;
+    answer(address, "pool_acquire", json!({})).await;
+
+    for wrong in ["worker-2", "vm-9"] {
+        let (text, failed) = call(address, "pool_release", json!({ "worker": wrong })).await;
+        assert!(
+            failed && text.contains("There is no Machine named"),
+            "{text}"
+        );
+    }
+    assert!(desktop.leased("worker-02").await);
+    assert_eq!(desktop.bruny.count("POST /v1/vms/vm-1/actions"), 0);
+
+    let done = answer(address, "pool_release", json!({ "worker": "vm-1" })).await;
+    assert_eq!(done, json!({ "kind": "released", "worker": "worker-02" }));
+    assert!(!desktop.leased("worker-02").await);
+    assert_eq!(desktop.bruny.count("POST /v1/vms/vm-1/actions"), 1);
+
+    // A Machine that is gone leaves its Lease, which its name still clears.
+    let owner = desktop.app.pool_owner().unwrap();
+    desktop.lease("worker-09", &owner).await;
+    let done = answer(address, "pool_release", json!({ "worker": "worker-09" })).await;
+    assert_eq!(done["kind"], "released");
+    assert!(!desktop.leased("worker-09").await);
 }
 
 #[tokio::test]

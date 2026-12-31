@@ -25,7 +25,8 @@ function Mcp() {
   const savePort = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const port = Number(new FormData(event.currentTarget).get("port"));
-    if (port !== status.port) load(bridge.setMcpPort(port));
+    // The same port again is a retry, after what had it let go.
+    if (port !== status.port || status.error) load(bridge.setMcpPort(port));
   };
 
   return (
@@ -68,7 +69,8 @@ function Mcp() {
         </div>
       ))}
 
-      {error && <p role="alert">{error}</p>}
+      {/* A retry that fails the same way is already shown above. */}
+      {error && error !== status.error && <p role="alert">{error}</p>}
     </div>
   );
 }

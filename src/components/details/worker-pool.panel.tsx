@@ -72,7 +72,7 @@ function WorkerPool({ machine }: { machine: Machine }) {
           {!lease ? "Free" : lease.stale ? "Expired" : remaining(lease.remainingSecs)}
         </span>
       </div>
-      {status.usingFallback && <LocalLocksOnly />}
+      {status.usingFallback && <LocalLocksOnly reason={status.fallbackReason} />}
       {lease && (
         <dl className="pool-lease">
           <dt>Host</dt>

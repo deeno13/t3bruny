@@ -560,6 +560,78 @@ async fn a_failed_wake_gives_the_lease_back() {
 }
 
 #[tokio::test]
+async fn an_unnamed_acquire_passes_over_a_worker_that_cannot_wake() {
+    let desktop = Desktop::new("").await;
+    desktop.fake_fork_cli();
+    desktop.machines(&["worker-01", "worker-02"], "stopped");
+    let actions = |name: &str| format!("/v1/vms/vm-{name}/actions");
+    desktop.bruny.on(&actions("worker-01"), 400, json!({}));
+    desktop.bruny.on(&actions("worker-02"), 400, json!({}));
+
+    // None wakes: the first Worker's failure, and no Burst Fork.
+    let failed = desktop.app.pool_acquire(None, None, false, true).await;
+    let why = format!("{:#}", failed.unwrap_err());
+    assert!(why.starts_with("could not wake worker-01: "), "{why}");
+    assert_eq!(desktop.locks(), json!({}));
+    assert!(desktop.cli_log().is_empty());
+
+    desktop.bruny.on(&actions("worker-02"), 200, json!({}));
+    let running = vm("vm-worker-02", "worker-02", "running");
+    desktop.bruny.on("/v1/vms/vm-worker-02", 200, running);
+    let taken = desktop.app.pool_acquire(None, None, false, false).await;
+    assert_eq!(taken.unwrap(), acquired("worker-02"));
+    assert!(desktop.locks().get("worker-01").is_none());
+}
+
+#[tokio::test]
+async fn a_half_made_burst_fork_is_named_in_the_error() {
+    let desktop = Desktop::new("lock-host").await;
+    desktop.reachable_lock_host();
+    desktop.machines(&["worker-01"], "running");
+    fake_cli(
+        &desktop.home().join("bin"),
+        "if [ \"$1\" = fork ]; then echo 'gave up' >&2; exit 1; fi",
+    );
+    let failed = desktop.app.pool_burst_fork(None, false).await;
+    let why = format!("{:#}", failed.unwrap_err());
+    assert!(why.starts_with("could not finish forking burst-"), "{why}");
+    assert!(why.contains("it may be running"), "{why}");
+    assert!(why.ends_with("gave up"), "{why}");
+
+    // An answer that lists no Machine says none was made; one that cannot be read does not.
+    desktop.fake_fork_cli();
+    desktop.fork_answer(&[]);
+    let failed = desktop.app.pool_burst_fork(None, false).await;
+    let why = format!("{:#}", failed.unwrap_err());
+    assert!(why.starts_with("Bruny made no Machine"), "{why}");
+    fs::write(desktop.home().join("fork-out.json"), "Forked.").unwrap();
+    let failed = desktop.app.pool_burst_fork(None, false).await;
+    let why = format!("{:#}", failed.unwrap_err());
+    assert!(why.starts_with("could not finish forking burst-"), "{why}");
+
+    // Made, but the lock host is lost before it can be leased.
+    let ssh = desktop.home().join("path/ssh");
+    let real = desktop.home().join("real-ssh");
+    fs::rename(&ssh, &real).unwrap();
+    let answered = desktop.home().join("answered");
+    fake_executable(
+        &ssh,
+        &format!(
+            "[ -e '{answered}' ] && exit 255\n: > '{answered}'\nexec '{real}' \"$@\"",
+            answered = answered.display(),
+            real = real.display(),
+        ),
+    );
+    desktop.fork_answer(&[("vm-burst-1", "burst-1224-020000")]);
+    let failed = desktop.app.pool_burst_fork(None, false).await;
+    let why = format!("{:#}", failed.unwrap_err());
+    assert!(
+        why.starts_with("burst-1224-020000 is running but could not be leased"),
+        "{why}"
+    );
+}
+
+#[tokio::test]
 async fn release_unlocks_only_a_machine_seen_paused_and_leaves_foreign_ones() {
     let desktop = Desktop::new("").await;
     desktop.machines(&["worker-01"], "running");

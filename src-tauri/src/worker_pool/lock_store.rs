@@ -140,6 +140,8 @@ pub struct Opened {
     pub snapshot: Snapshot,
     /// The lock host could not be reached, so these are only this computer's Leases.
     pub using_fallback: bool,
+    /// Why it could not.
+    pub fallback_reason: Option<String>,
 }
 
 /// Whether the configured lock host is this computer, known here as `this_host`.
@@ -156,6 +158,7 @@ pub async fn open(
     local: LockStore,
 ) -> Result<Opened> {
     let mut using_fallback = false;
+    let mut fallback_reason = None;
     if !is_local(lock_host, this_host) {
         let store = LockStore::Remote {
             ssh,
@@ -167,11 +170,15 @@ pub async fn open(
                     store,
                     snapshot,
                     using_fallback,
+                    fallback_reason,
                 });
             }
             Err(e) => {
                 tracing::warn!("lock host unreachable, using local locks: {e:#}");
                 using_fallback = true;
+                // `ssh` puts why on its last line, below any warnings.
+                let why = format!("{e:#}");
+                fallback_reason = Some(why.lines().last().unwrap_or_default().to_owned());
             }
         }
     }
@@ -180,6 +187,7 @@ pub async fn open(
         store: local,
         snapshot,
         using_fallback,
+        fallback_reason,
     })
 }
 

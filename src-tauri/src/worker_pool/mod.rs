@@ -32,6 +32,8 @@ pub struct PoolStatus {
     /// The lock host, or "local"; `None` while the pool is off.
     pub source: Option<String>,
     pub using_fallback: bool,
+    /// Why the lock host could not be reached.
+    pub fallback_reason: Option<String>,
     /// The configured Workers, then any other locked Machine.
     pub workers: Vec<PoolWorker>,
 }
@@ -104,6 +106,7 @@ impl App {
             bruny_pool_detected: self.bruny_pool_detected(),
             source: None,
             using_fallback: false,
+            fallback_reason: None,
             workers: Vec::new(),
         };
         if !pool.enabled {
@@ -116,6 +119,7 @@ impl App {
             LockStore::Remote { ref host, .. } => host.clone(),
         });
         status.using_fallback = opened.using_fallback;
+        status.fallback_reason = opened.fallback_reason.clone();
         let others = snapshot.locks.keys().filter(|w| !pool.workers.contains(w));
         status.workers = pool
             .workers
@@ -168,6 +172,7 @@ impl App {
             None => pool.workers.clone(),
         };
         let mut leased = None;
+        let mut failed_wake = None;
         for name in &candidates {
             check_worker(name)?;
             let Some(vm) = vms.iter().find(|vm| &vm.name == name) else {
@@ -185,7 +190,11 @@ impl App {
                         if let Err(e) = opened.store.release(name, &holder.host, false).await {
                             tracing::warn!("could not give back the Lease on {name}: {e:#}");
                         }
-                        return Err(e);
+                        // A later Worker may succeed, and this one may still come up.
+                        tracing::warn!("could not wake {name}: {e:#}");
+                        failed_wake
+                            .get_or_insert_with(|| e.context(format!("could not wake {name}")));
+                        continue;
                     }
                     return Ok(PoolOutcome::Acquired {
                         worker: name.clone(),
@@ -199,6 +208,10 @@ impl App {
                     });
                 }
             }
+        }
+        // Not on to a Burst Fork: what kept a Worker from waking may stop a new Machine too.
+        if let Some(e) = failed_wake {
+            return Err(e);
         }
         match leased {
             Some(_) if burst && worker.is_none() => {
@@ -240,7 +253,8 @@ impl App {
         );
         ensure!(
             pool.max_vms > 0 && vms.len() < pool.max_vms as usize,
-            "Cannot Burst Fork: all {} VM slots are in use ({}/{})",
+            "Cannot Burst Fork: all {} VM slots are in use ({}/{}). Raise Max VMs under Worker \
+             Pool in Settings.",
             pool.max_vms,
             vms.len(),
             pool.max_vms
@@ -261,7 +275,20 @@ impl App {
         let printed = process::run(cmd, "", BURST_FORK_TIMEOUT).await;
         // Also after a failure, which may have left a Machine made.
         self.refresh_fleet().await;
-        let machine = forked_machines(&printed?)?.remove(0);
+        let unknown = || {
+            format!("could not finish forking {name}; it may be running, check before trying again")
+        };
+        let printed = printed.with_context(unknown)?;
+        let machine = forked_machines(&printed)
+            // An empty answer says that none was made; one that cannot be read does not.
+            .map_err(|e| {
+                if e.is::<serde_json::Error>() {
+                    e.context(unknown())
+                } else {
+                    e
+                }
+            })?
+            .remove(0);
         check_worker(&machine.name)?;
         let created_at = self.clock.now();
         // Record both `pending_forks` (for T3 identity hygiene) and `tracked_bursts` (for safe
@@ -279,11 +306,17 @@ impl App {
             );
             Ok(())
         })?;
-        match opened
+        let acquired = opened
             .store
             .acquire(&machine.name, holder, pool.lease_ttl_secs)
-            .await?
-        {
+            .await
+            .with_context(|| {
+                format!(
+                    "{} is running but could not be leased; release it in t3bruny",
+                    machine.name
+                )
+            })?;
+        match acquired {
             Acquire::Acquired { .. } => Ok(PoolOutcome::Acquired {
                 worker: machine.name,
             }),
@@ -339,13 +372,17 @@ impl App {
             .store
             .read(|state| state.tracked_bursts.get(worker).cloned());
         let is_burst = worker.starts_with("burst-") || tracked.is_some();
-        // A Machine that is gone leaves only its tracking record and Lease to remove.
-        if let Some(vm) = self
+        let vm = self
             .pool_machines()
             .await?
             .into_iter()
-            .find(|vm| vm.name == worker)
-        {
+            .find(|vm| vm.name == worker);
+        ensure!(
+            vm.is_some() || tracked.is_some() || opened.snapshot.locks.contains_key(worker),
+            "There is no Machine named {worker}"
+        );
+        // A Machine that is gone leaves only its tracking record and Lease to remove.
+        if let Some(vm) = vm {
             if is_burst {
                 let caller_owner = self.pool_owner()?;
                 let lease_owner = opened.snapshot.live(worker).map(|lease| lease.owner);

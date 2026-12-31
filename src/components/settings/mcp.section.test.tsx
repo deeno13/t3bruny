@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, test, vi } from "vitest";
 import { type Bridge, BridgeProvider } from "../../api/bridge";
@@ -43,6 +43,19 @@ describe("MCP server settings", () => {
 
     expect(await screen.findByText("http://127.0.0.1:43000/mcp")).toBeTruthy();
     expect(setPort).toHaveBeenCalledExactlyOnceWith(43000);
+  });
+
+  test("tries the same port again after it could not listen", async () => {
+    const bridge = createMockBridge();
+    const status = await bridge.getMcpStatus();
+    bridge.getMcpStatus = async () => ({ ...status, error: "could not listen on 127.0.0.1:42699" });
+    const setPort = vi.spyOn(bridge, "setMcpPort");
+    show(bridge);
+
+    await userEvent.type(await screen.findByLabelText("Port"), "{Enter}");
+
+    expect(setPort).toHaveBeenCalledExactlyOnceWith(42699);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 
   test("says what went wrong", async () => {

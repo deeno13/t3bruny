@@ -533,6 +533,7 @@ export function createMockBridge(start: Partial<Topics> = {}): MockBridge {
         brunyPoolDetected: false,
         source: enabled ? "local" : null,
         usingFallback: false,
+        fallbackReason: null,
         workers: enabled ? workers.map((name) => ({ name, configured: true, lease: null })) : [],
       };
     },
