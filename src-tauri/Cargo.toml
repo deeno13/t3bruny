@@ -1,6 +1,6 @@
 [package]
 name = "t3bruny"
-version = "0.1.0"
+version = "0.1.1"
 description = "Unofficial menu bar control plane for Bruny cloud sandboxes and T3 Code"
 license = "MIT"
 edition = "2024"
