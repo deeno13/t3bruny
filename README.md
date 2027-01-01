@@ -18,6 +18,9 @@
   <a href="#compatibility">Compatibility</a> ·
   <a href="#build-from-source">Build from source</a>
 </p>
+
+`t3bruny` is an unofficial project. It is not affiliated with, sponsored by or endorsed by T3 Code, Bruny, Maideasy Sdn. Bhd., Boat or t3boat. All product names, logos and trademarks are the property of their respective owners.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/popover-dark.png">
@@ -145,5 +148,3 @@ Once the menu bar icon appears, [connect to Bruny](#connect-to-bruny). See [CONT
 ## Credits and license
 
 `t3bruny` adapts the sleep-aware T3 Code proxy and Tauri tray foundations from [paukraft/t3boat](https://github.com/paukraft/t3boat) by Pau Kraft. It is licensed under the [MIT License](LICENSE), which preserves `Copyright (c) 2026 Pau Kraft`. See [NOTICE](NOTICE) for the upstream reference and redistribution details.
-
-`t3bruny` is an unofficial project. It is not affiliated with, sponsored by or endorsed by T3 Code, Bruny, Maideasy Sdn. Bhd., Boat or t3boat. All product names, logos and trademarks are the property of their respective owners.
